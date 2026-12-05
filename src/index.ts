@@ -17,6 +17,8 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { PipelineError } from './errors.ts'
+import { agentOptionsOf, resolveTaskConfig, toTaskRuntimeConfig } from './config.ts'
+import type { ResolvedTaskConfig, TaskRuntimeConfig } from './config.ts'
 import { registerRoutes } from './http.ts'
 import { createProjection } from './projection.ts'
 import type { PipelineState, ProjectedRun } from './projection.ts'
@@ -24,7 +26,7 @@ import { DagRun } from './run.ts'
 import type { TaskOutcome, TaskTransition } from './run.ts'
 import { foldTaskChange, MAX_INDEXED_RUNS, repairLoadedRun, runsDomain } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
-import { taskDefinitionSchema, templatesDomain, validateTemplate } from './templates.ts'
+import { taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
 import type {
   CreateTemplateInput,
@@ -65,6 +67,7 @@ const createInputSchema = zod.object({
   name: zod.string().trim().min(1).max(120),
   description: zod.string().max(320).optional(),
   tasks: zod.array(taskDefinitionSchema).min(1).max(TASK_LIST_LIMIT),
+  defaults: templateDefaultsSchema.optional(),
 })
 
 /** The pipeline service. */
@@ -149,7 +152,12 @@ export class PipelineService extends Service {
         id: existing?.id ?? `tpl-${randomUUID().replaceAll('-', '').slice(0, 12)}`,
         name: parsed.data.name,
         ...parsed.data.description === undefined ? {} : { description: parsed.data.description },
-        versions: [...(existing?.versions ?? []), { version, tasks: parsed.data.tasks, createdAt: Date.now() }],
+        versions: [...(existing?.versions ?? []), {
+          version,
+          tasks: parsed.data.tasks,
+          createdAt: Date.now(),
+          ...parsed.data.defaults === undefined ? {} : { defaults: parsed.data.defaults },
+        }],
         currentVersion: version,
       }
       await table.put(record.id, record)
@@ -192,22 +200,21 @@ export class PipelineService extends Service {
     if (version === undefined) {
       throw new PipelineError(`template "${record.id}" has no version ${versionNumber}`, 'PIPELINE_TEMPLATE_NOT_FOUND')
     }
-    const runProvider = request.agent ?? this.resolved.defaultProvider
+    // Resolve every task's child configuration once, before anything starts, so a
+    // provider or capability that cannot honour the template rejects the whole run
+    // instead of failing one node halfway through.
+    const configs = new Map<string, ResolvedTaskConfig>()
+    const runtimes = new Map<string, TaskRuntimeConfig>()
     for (const task of version.tasks) {
-      const name = task.agent ?? runProvider
-      const provider = this.ctx.subagents.getProvider(name)
-      if (provider === undefined) {
-        throw new PipelineError(
-          `no subagent provider "${name}" is registered${task.agent === undefined ? ' as the pipeline default' : ` for task "${task.id}"`}`,
-          'PIPELINE_PROVIDER_UNAVAILABLE',
-        )
-      }
-      if (task.model !== undefined && !provider.capabilities.agentOptions) {
-        throw new PipelineError(
-          `subagent provider "${name}" cannot override the model for task "${task.id}"`,
-          'PIPELINE_CAPABILITY_UNAVAILABLE',
-        )
-      }
+      const resolved = resolveTaskConfig(task, {
+        defaultProvider: this.resolved.defaultProvider,
+        ...version.defaults === undefined ? {} : { defaults: version.defaults },
+        ...request.agent === undefined ? {} : { runProvider: request.agent },
+      })
+      configs.set(task.id, resolved)
+      const runtime = toTaskRuntimeConfig(resolved)
+      runtimes.set(task.id, runtime)
+      this.assertProviderSupports(runtime, task.id)
     }
     const session = agent.session
     const runId = `run-${randomUUID().replaceAll('-', '').slice(0, 12)}`
@@ -217,9 +224,13 @@ export class PipelineService extends Service {
       templateId: record.id,
       templateVersion: version.version,
       ...request.params === undefined ? {} : { params: request.params },
+      // The resolved configuration, so the run remains reproducible from its own
+      // log even after the template gains a newer version.
+      config: Object.fromEntries([...configs].map(([id, resolved]) => [id, toTaskRuntimeConfig(resolved)])),
     })
     for (const task of version.tasks) {
       const title = taskTitle(task.do)
+      const runtime = runtimes.get(task.id)
       appendPluginRecord(session, 'plugin:dsh-pipeline/task', {
         version: 1,
         runId,
@@ -229,7 +240,11 @@ export class PipelineService extends Service {
         // Always written, empty included, so a task's edges are never mistaken
         // for a row recorded before edges existed.
         dependsOn: [...(task.depends_on ?? [])],
-        ...task.agent === undefined ? {} : { agent: task.agent },
+        // The provider the child will actually start with, not just the authored
+        // override, so the panel names the same provider the run used.
+        ...runtime === undefined ? {} : { agent: runtime.provider },
+        ...runtime?.model === undefined ? {} : { model: runtime.model },
+        ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
       })
     }
     // The catalog row exists before the first task runs, so the global panel can
@@ -237,12 +252,15 @@ export class PipelineService extends Service {
     const startedAt = Date.now()
     const tasks = version.tasks.map(task => {
       const title = taskTitle(task.do)
+      const runtime = runtimes.get(task.id)
       return {
         id: task.id,
         status: 'pending' as const,
         ...title === '' ? {} : { title },
         depends_on: [...(task.depends_on ?? [])],
-        ...task.agent === undefined ? {} : { agent: task.agent },
+        ...runtime === undefined ? {} : { agent: runtime.provider },
+        ...runtime?.model === undefined ? {} : { model: runtime.model },
+        ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
       }
     })
     const index: RunIndexRecord = {
@@ -254,6 +272,7 @@ export class PipelineService extends Service {
       status: 'running',
       startedAt,
       ...request.params === undefined ? {} : { params: request.params },
+      config: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime])),
       tasks,
     }
     this.indexRows.set(runId, index)
@@ -263,7 +282,7 @@ export class PipelineService extends Service {
       tasks: version.tasks,
       ...request.params === undefined ? {} : { params: request.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
-      execute: (task, prompt, signal, started) => this.executeTask(runId, runProvider, root, task, prompt, signal, started),
+      execute: (task, prompt, signal, started) => this.executeTask(runId, runtimes.get(task.id), root, task, prompt, signal, started),
       onChange: transition => {
         this.record(() => {
           appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...transition })
@@ -336,6 +355,19 @@ export class PipelineService extends Service {
     appendPluginRecord(session, 'plugin:dsh-pipeline/status', { version: 1, runId, status: 'aborted' })
     await this.ctx.sessions.flush(session)
     this.finishIndex(runId, 'aborted')
+  }
+
+  /**
+   * The resolved plugin configuration, for the browser's effective-config view.
+   * @returns the provider a task falls back to when neither the template nor the
+   *   run names one, plus the concurrency and timeout bounds.
+   */
+  runtimeDefaults(): { defaultProvider: string; maxConcurrentTasks: number; taskTimeoutMs: number } {
+    return {
+      defaultProvider: this.resolved.defaultProvider,
+      maxConcurrentTasks: this.resolved.maxConcurrentTasks,
+      taskTimeoutMs: this.resolved.taskTimeoutMs,
+    }
   }
 
   /**
@@ -448,9 +480,40 @@ export class PipelineService extends Service {
     return withLiveness(run, this.live.has(runId))
   }
 
+  /**
+   * Reject a task whose provider cannot honour its resolved configuration, before
+   * any child starts.
+   * @param runtime - the resolved configuration.
+   * @param taskId - task id, for the error message.
+   * @throws {@link PipelineError} `PIPELINE_PROVIDER_UNAVAILABLE` or
+   *   `PIPELINE_CAPABILITY_UNAVAILABLE`.
+   */
+  private assertProviderSupports(runtime: TaskRuntimeConfig, taskId: string): void {
+    const provider = this.ctx.subagents.getProvider(runtime.provider)
+    if (provider === undefined) {
+      throw new PipelineError(
+        `no subagent provider "${runtime.provider}" is registered for task "${taskId}"`,
+        'PIPELINE_PROVIDER_UNAVAILABLE',
+      )
+    }
+    const overrides = runtime.model !== undefined || runtime.reasoningEffort !== undefined || runtime.maxTokens !== undefined
+    if (overrides && !provider.capabilities.agentOptions) {
+      throw new PipelineError(
+        `subagent provider "${runtime.provider}" cannot override provider options for task "${taskId}"`,
+        'PIPELINE_CAPABILITY_UNAVAILABLE',
+      )
+    }
+    if (runtime.agentPreset !== undefined && !provider.capabilities.agentPreset) {
+      throw new PipelineError(
+        `subagent provider "${runtime.provider}" cannot select an agent preset for task "${taskId}"`,
+        'PIPELINE_CAPABILITY_UNAVAILABLE',
+      )
+    }
+  }
+
   private async executeTask(
     runId: string,
-    runProvider: string,
+    runtime: TaskRuntimeConfig | undefined,
     root: Agent,
     task: TaskDefinition,
     prompt: string,
@@ -459,7 +522,14 @@ export class PipelineService extends Service {
   ): Promise<TaskOutcome> {
     // AbortSignal.any covers both the run's cancellation and the per-task deadline.
     const taskSignal = AbortSignal.any([signal, AbortSignal.timeout(this.resolved.taskTimeoutMs)])
-    const provider = task.agent ?? runProvider
+    // `runtime` is always present for a task of this run; the fallback keeps the
+    // executor total for a caller that builds one by hand.
+    const resolved: TaskRuntimeConfig = runtime ?? {
+      provider: task.agent ?? this.resolved.defaultProvider,
+      ...task.model === undefined ? {} : { model: task.model },
+    }
+    const provider = resolved.provider
+    const agentOptions = agentOptionsOf(resolved)
     const activation = await this.ctx.subagents.startActivation({
       provider,
       label: `pipeline ${runId} ${task.id}`,
@@ -467,18 +537,35 @@ export class PipelineService extends Service {
       parent: root,
       prompt: [{ type: 'text', text: prompt }],
       signal: taskSignal,
-      ...task.model === undefined ? {} : { agentOptions: { model: task.model } },
+      ...resolved.agentPreset === undefined ? {} : { agentPreset: resolved.agentPreset },
+      ...agentOptions === undefined ? {} : { agentOptions },
     })
     started(activation.childId, provider)
+    // A local provider reports only `stopReason: 'error'`; the model call's own
+    // message lives in the child's `turn/end`. Watch for it here rather than
+    // reading the child's log, which the Session API deprecates for new callers
+    // and which a disposed child would no longer serve.
+    let failure: string | undefined
+    const stopWatching = this.ctx.on('session/event', (session, event) => {
+      if (session.id !== activation.childId || event.type !== 'turn/end') return
+      const reason = event.data.reason
+      if (reason.kind !== 'error') return
+      const message = reason.error.message.trim()
+      if (message !== '') failure = message
+    })
     try {
       const result = await Promise.race([activation.result, rejectionOnAbort(taskSignal)])
       if (result.stopReason !== 'completed') {
-        return { error: result.diagnostic ?? `child stopped with ${result.stopReason}` }
+        return {
+          error: result.diagnostic ?? failure ?? `child stopped with ${result.stopReason}`,
+        }
       }
       return { output: result.output.filter(block => block.type === 'text').map(block => block.text).join('') }
     } catch (error: unknown) {
+      failure ??= renderError(error)
       return { error: renderError(error) }
     } finally {
+      stopWatching()
       await activation.dispose().catch((error: unknown) => {
         this.ctx.logger.warn(`dsh-pipeline: disposing task "${task.id}" failed: ${renderError(error)}`)
       })
@@ -508,7 +595,11 @@ function templateView(record: TemplateRecord): TemplateView {
     name: record.name,
     ...record.description === undefined ? {} : { description: record.description },
     currentVersion: record.currentVersion,
-    versions: record.versions.map(version => ({ version: version.version, tasks: version.tasks })),
+    versions: record.versions.map(version => ({
+      version: version.version,
+      tasks: version.tasks,
+      ...version.defaults === undefined ? {} : { defaults: version.defaults },
+    })),
   }
 }
 

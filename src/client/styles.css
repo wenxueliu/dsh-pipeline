@@ -1074,3 +1074,61 @@
   padding: 0 4px;
   font-size: 11px;
 }
+
+/* ---- Template configuration view -------------------------------------- */
+
+.dsh-pipeline-inlineTabs {
+  margin: 0 0 12px;
+  padding: 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.dsh-pipeline-config {
+  display: flex;
+  flex-direction: column;
+}
+
+.dsh-pipeline-configRaw {
+  max-height: 420px;
+}
+
+.dsh-pipeline-configValue {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.dsh-pipeline-configLayer {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 999px;
+  color: var(--dsw-alias-label-quaternary);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+/* The layer tag carries meaning beyond its colour: plugin, template, and task
+ * each read differently, and the text is always present. */
+.dsh-pipeline-configValue[data-layer='template'] .dsh-pipeline-configLayer {
+  color: var(--dsw-alias-state-business-primary);
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+.dsh-pipeline-configValue[data-layer='task'] .dsh-pipeline-configLayer {
+  color: var(--dsw-alias-state-success-primary);
+  border-color: var(--dsw-alias-state-success-primary);
+}
+
+.dsh-pipeline-configUnset {
+  color: var(--dsw-alias-label-quaternary);
+}
+
+.dsh-pipeline-configLayers {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+}

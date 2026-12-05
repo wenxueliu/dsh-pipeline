@@ -43,6 +43,7 @@ function harness(overrides: Partial<PipelineService> = {}) {
     listTemplates: () => [template],
     getIndexedRun: (id: string) => (id === run.runId ? run : undefined),
     findTemplate: (id: string) => (id === template.id ? template : undefined),
+    runtimeDefaults: () => ({ defaultProvider: 'spawn', maxConcurrentTasks: 4, taskTimeoutMs: 1_000 }),
     ...overrides,
   } as unknown as PipelineService
   const ctx = {
@@ -108,7 +109,7 @@ describe('handleCatalogRequest', () => {
 
   it('serves one template with its runs', async () => {
     expect(await handleCatalogRequest(service, get(`${TEMPLATES_ROUTE}/${template.id}`)).then(response => response.json()))
-      .toEqual({ template, runs: [run] })
+      .toEqual({ template, runs: [run], defaults: { defaultProvider: 'spawn' } })
   })
 
   it('filters a template detail to that template’s runs', async () => {

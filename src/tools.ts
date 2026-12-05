@@ -60,9 +60,25 @@ const TASK_ITEM_SCHEMA = {
     id: { type: 'string', required: true, description: 'Unique task id within the template.' },
     do: { type: 'string', required: true, description: 'Work the child agent must perform, stated as an instruction.' },
     depends_on: { type: 'array', items: { type: 'string' }, description: 'Task ids that must finish before this task starts.' },
-    agent: { type: 'string', description: 'Subagent provider for this task; omit to use the pipeline default.' },
-    model: { type: 'string', description: 'Model for this task\'s child session; omit to inherit the caller\'s model.' },
+    agent: { type: 'string', description: 'Subagent provider for this task; overrides the template default.' },
+    model: { type: 'string', description: 'Model for this task\'s child session; overrides the template default.' },
+    reasoning_effort: { type: 'string', description: 'Adapter-owned reasoning effort for this task, e.g. "high".' },
+    max_tokens: { type: 'integer', description: 'Per-request output-token cap for this task.' },
+    agent_preset: { type: 'string', description: 'Agent preset id giving this task\'s child its own composition; the provider must support it.' },
     output: { type: 'string', description: 'Expected artifact, passed to the child as guidance.' },
+  },
+} as const
+
+/** The version-level runtime defaults, one place to configure a template's nodes. */
+const DEFAULTS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    provider: { type: 'string', description: 'Subagent provider every task without its own `agent` uses.' },
+    model: { type: 'string', description: 'Model every task without its own `model` uses.' },
+    reasoning_effort: { type: 'string', description: 'Reasoning effort every task without its own uses.' },
+    max_tokens: { type: 'integer', description: 'Output-token cap every task without its own uses.' },
+    agent_preset: { type: 'string', description: 'Agent preset every task without its own uses.' },
   },
 } as const
 
@@ -78,6 +94,7 @@ export function apply(ctx: Context): void {
       'A template is a named task graph; each task runs in its own new Session and may depend on earlier tasks. A task\'s `do` must be self-contained: its child Session sees only `do`, the run `params`, and its upstream tasks\' outputs, never this conversation.',
       'create without template_id starts a new template. create with template_id appends a new version and leaves earlier versions intact. Templates persist across sessions; prefer appending a version over creating a duplicate template when revising a pipeline.',
       'Example create: { "action": "create", "name": "tech-article", "tasks": [ { "id": "research", "do": "Research the topic and list findings", "output": "notes" }, { "id": "draft", "do": "Write 800 words from the notes", "depends_on": ["research"], "output": "draft" } ] }.',
+      'Each task runs in its own new Session, so it can pick its own model: set `defaults` once for the whole template (provider, model, reasoning_effort, max_tokens, agent_preset) and let a task override any of them. Resolution order is plugin default → template defaults → task. A run may override the provider for every task.',
       'List before creating when the user may already have a suitable template.',
     ].join(' '),
     parameters: {
@@ -86,6 +103,7 @@ export function apply(ctx: Context): void {
       name: { type: 'string', description: 'Template name, required for create.' },
       description: { type: 'string', description: 'Optional human-readable template description.' },
       tasks: { type: 'array', items: TASK_ITEM_SCHEMA, description: 'Complete task graph, required for create.' },
+      defaults: DEFAULTS_SCHEMA,
     },
     output: jsonOutput({ type: 'json' }),
     execute(args) {
@@ -103,13 +121,26 @@ export function apply(ctx: Context): void {
         ...task.depends_on === undefined ? {} : { depends_on: task.depends_on },
         ...task.agent === undefined ? {} : { agent: task.agent },
         ...task.model === undefined ? {} : { model: task.model },
+        ...task.reasoning_effort === undefined ? {} : { reasoningEffort: task.reasoning_effort },
+        ...task.max_tokens === undefined ? {} : { maxTokens: task.max_tokens },
+        ...task.agent_preset === undefined ? {} : { agentPreset: task.agent_preset },
         ...task.output === undefined ? {} : { output: task.output },
       }))
+      const defaults = args.defaults === undefined
+        ? undefined
+        : {
+          ...args.defaults.provider === undefined ? {} : { provider: args.defaults.provider },
+          ...args.defaults.model === undefined ? {} : { model: args.defaults.model },
+          ...args.defaults.reasoning_effort === undefined ? {} : { reasoningEffort: args.defaults.reasoning_effort },
+          ...args.defaults.max_tokens === undefined ? {} : { maxTokens: args.defaults.max_tokens },
+          ...args.defaults.agent_preset === undefined ? {} : { agentPreset: args.defaults.agent_preset },
+        }
       return ctx.pipelines.createTemplate({
         ...args.template_id === undefined ? {} : { templateId: args.template_id },
         name: args.name,
         ...args.description === undefined ? {} : { description: args.description },
         tasks,
+        ...defaults === undefined ? {} : { defaults },
       }).then(template => asJson({ template }))
     },
   }))

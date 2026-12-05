@@ -22,6 +22,15 @@ export const INDEXED_TASK_STATUSES = ['pending', 'in_progress', 'done', 'failed'
 /** Output and error text kept per task in the catalog; the full text stays in the Session log. */
 export const INDEXED_TEXT_LIMIT = 8_000
 
+/** One task's resolved child configuration, as the catalog carries it. */
+export const indexedTaskConfigSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1).optional(),
+  reasoningEffort: z.string().min(1).optional(),
+  maxTokens: z.number().int().positive().optional(),
+  agentPreset: z.string().min(1).optional(),
+}).strict()
+
 /** One task as the catalog carries it: identity, state, edges, and bounded text. */
 export const indexedTaskSchema = z.object({
   id: z.string().min(1),
@@ -31,6 +40,10 @@ export const indexedTaskSchema = z.object({
   depends_on: z.array(z.string().min(1)).optional(),
   /** Subagent provider this task ran on, when the template overrode the run default. */
   agent: z.string().max(80).optional(),
+  /** Model this task's child was started with, when it set one. */
+  model: z.string().max(120).optional(),
+  /** Agent preset this task's child was started with, when it selected one. */
+  agentPreset: z.string().max(80).optional(),
   output: z.string().optional(),
   error: z.string().optional(),
 }).strict()
@@ -47,6 +60,8 @@ export const runIndexSchema = z.object({
   endedAt: z.number().optional(),
   /** Run-level parameters supplied at start; absent in rows written before v2. */
   params: z.json().optional(),
+  /** Resolved per-task configuration; absent in rows written before v3. */
+  config: z.record(z.string(), indexedTaskConfigSchema).optional(),
   tasks: z.array(indexedTaskSchema),
 }).strict()
 
@@ -58,9 +73,10 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 2,
-  // v1 rows lack the graph fields; the schema above declares them optional.
-  compatibleVersions: [1],
+  version: 3,
+  // v1 rows lack the graph fields and v2 rows lack the resolved config; the
+  // schema declares both optional, so older rows stay readable.
+  compatibleVersions: [1, 2],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 

@@ -17,6 +17,15 @@ export const TERMINAL_RUN_STATUSES = ['succeeded', 'failed', 'aborted'] as const
 const taskStatusSchema = z.enum(TASK_STATUSES)
 const terminalRunStatusSchema = z.enum(TERMINAL_RUN_STATUSES)
 
+/** One task's resolved child configuration, as a run recorded it. */
+export const taskConfigSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1).optional(),
+  reasoningEffort: z.string().min(1).optional(),
+  maxTokens: z.number().int().positive().optional(),
+  agentPreset: z.string().min(1).optional(),
+}).strict()
+
 /** Run creation: binds a run to the template version it executes. */
 export const runRecordSchema = z.object({
   version: z.literal(1),
@@ -24,6 +33,11 @@ export const runRecordSchema = z.object({
   templateId: z.string().min(1),
   templateVersion: z.number().int().positive(),
   params: z.json().optional(),
+  /**
+   * Resolved per-task configuration, keyed by task id. Absent in runs recorded
+   * before the resolver existed; those runs used the provider alone.
+   */
+  config: z.record(z.string(), taskConfigSchema).optional(),
 })
 
 /** One task transition, appended for every state change including the initial `pending` rows. */
@@ -38,6 +52,10 @@ export const taskRecordSchema = z.object({
   dependsOn: z.array(z.string().min(1)).max(63).optional(),
   /** Subagent provider this task runs on, written once at activation. */
   agent: z.string().min(1).max(80).optional(),
+  /** Model this task's child was started with, when it overrode the run default. */
+  model: z.string().min(1).max(120).optional(),
+  /** Agent preset this task's child was started with, when it selected one. */
+  agentPreset: z.string().min(1).max(80).optional(),
   childSessionId: z.string().min(1).optional(),
   output: z.string().optional(),
   error: z.string().optional(),
@@ -50,6 +68,8 @@ export const runStatusRecordSchema = z.object({
   status: terminalRunStatusSchema,
 })
 
+/** One task's resolved configuration as stored. */
+export type TaskConfigRecord = z.infer<typeof taskConfigSchema>
 /** Validated run record. */
 export type RunRecord = z.infer<typeof runRecordSchema>
 /** Validated task record. */
@@ -66,6 +86,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       templateId: string
       templateVersion: number
       params?: JsonValue
+      config?: Record<string, TaskConfigRecord>
     }
     /** One task state transition within a run. */
     'plugin:dsh-pipeline/task': {
@@ -76,6 +97,8 @@ declare module '@deepseek-ai/dsh-session/types' {
       title?: string
       dependsOn?: string[]
       agent?: string
+      model?: string
+      agentPreset?: string
       childSessionId?: string
       output?: string
       error?: string

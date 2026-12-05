@@ -16,10 +16,16 @@ export type TaskDefinition = {
   do: string
   /** Task ids that must reach `done` before this task starts. */
   depends_on?: string[] | undefined
-  /** Subagent provider override; the run or plugin default fills the gap. */
+  /** Subagent provider override; the template default, run override, or plugin default fills the gap. */
   agent?: string | undefined
-  /** Model override for this task's child Session; omitted inherits the caller's model. */
+  /** Model override for this task's child Session; omitted inherits the template default or caller's model. */
   model?: string | undefined
+  /** Adapter-owned reasoning effort for this task's child Session. */
+  reasoningEffort?: string | undefined
+  /** Per-request output-token cap for this task's child Session. */
+  maxTokens?: number | undefined
+  /** Agent preset id giving this task's child its own composition; requires a provider that supports it. */
+  agentPreset?: string | undefined
   /** Expected artifact, passed to the child as a hint. */
   output?: string | undefined
 }
@@ -37,6 +43,17 @@ export type RunViewStatus = RunStatus | 'interrupted'
 export type TemplateVersionView = {
   version: number
   tasks: TaskDefinition[]
+  /** Defaults this version's tasks inherit for unset runtime fields. */
+  defaults?: TaskDefaultsView | undefined
+}
+
+/** A template version's shared runtime defaults. */
+export type TaskDefaultsView = {
+  provider?: string | undefined
+  model?: string | undefined
+  reasoningEffort?: string | undefined
+  maxTokens?: number | undefined
+  agentPreset?: string | undefined
 }
 
 /** One template with every version ever created. */
@@ -84,6 +101,8 @@ export type CreateTemplateInput = {
   name: string
   description?: string | undefined
   tasks: TaskDefinition[]
+  /** Runtime defaults every task without its own value inherits. */
+  defaults?: TaskDefaultsView | undefined
 }
 
 /** Input for {@link PipelineService.startRun}. */

@@ -15,7 +15,22 @@ export const taskDefinitionSchema = z.object({
   depends_on: z.array(z.string().trim().min(1).max(80)).max(63).optional(),
   agent: z.string().trim().min(1).max(80).optional(),
   model: z.string().trim().min(1).max(120).optional(),
+  reasoningEffort: z.string().trim().min(1).max(40).optional(),
+  maxTokens: z.number().int().positive().max(1_000_000).optional(),
+  agentPreset: z.string().trim().min(1).max(80).optional(),
   output: z.string().trim().min(1).max(400).optional(),
+}).strict()
+
+/**
+ * One template version's shared runtime defaults. Every field is optional: an
+ * absent field leaves the task's own value, then the plugin default, in charge.
+ */
+export const templateDefaultsSchema = z.object({
+  provider: z.string().trim().min(1).max(80).optional(),
+  model: z.string().trim().min(1).max(120).optional(),
+  reasoningEffort: z.string().trim().min(1).max(40).optional(),
+  maxTokens: z.number().int().positive().max(1_000_000).optional(),
+  agentPreset: z.string().trim().min(1).max(80).optional(),
 }).strict()
 
 /** One immutable template version. */
@@ -23,6 +38,8 @@ export const templateVersionSchema = z.object({
   version: z.number().int().positive(),
   tasks: z.array(taskDefinitionSchema).min(1).max(64),
   createdAt: z.number(),
+  /** Absent in v1 rows; every field is optional, so v1 stays readable. */
+  defaults: templateDefaultsSchema.optional(),
 }).strict()
 
 /** One template with its full version history. */
@@ -42,7 +59,10 @@ export type TemplateVersion = z.infer<typeof templateVersionSchema>
 /** The template catalog domain. */
 export const templatesDomain = defineDomain({
   name: 'dsh_pipeline_templates',
-  version: 1,
+  // 2: versions carry runtime defaults and tasks carry the extra knobs.
+  version: 2,
+  // v1 rows lack `defaults` and the new task fields, all of which are optional.
+  compatibleVersions: [1],
   tables: { templates: domainTable<string, TemplateRecord>(templateRecordSchema) },
 })
 

@@ -101,11 +101,40 @@ To stop mid-run, say "abort that run". The agent calls `pipeline_run` with `acti
 
 ## Configuration
 
+There are two layers of configuration, and it is worth knowing which is which before choosing where to put a value.
+
+### Where a pipeline's configuration lives
+
+**A pipeline's own configuration is data, not a file on disk.** A template is a versioned task graph stored in the host's `dsh_pipeline_templates` storage domain; its version carries the task list plus a `defaults` block. You author it by asking the agent (`pipeline_template`), and you read it on the template page's **Config** tab. There is deliberately no directory of pipeline YAML files: a file on disk would need its own loader, its own validation, its own reload story, and a second source of truth next to the versioned catalog the UI already shows.
+
+**The plugin's own knobs** are the `pipeline` row in `cordis.yml`:
+
 | field | default | meaning |
 |---|---|---|
-| `defaultProvider` | `spawn` | Session provider for tasks without an `agent` |
+| `defaultProvider` | `spawn` | Session provider for tasks that set neither `agent` nor a template default |
 | `maxConcurrentTasks` | `4` | Tasks executing at once |
 | `taskTimeoutMs` | `7_200_000` | Per-task wall-clock limit |
+
+**A task's child composition** is a third thing, and DSH owns it: an Agent preset is a Cordis plugin row (`@deepseek-ai/dsh-agent-preset`), declared through a bundle patch and installed with `plugin_manager`. The preset registry scans no directory and accepts no preset path — a preset is a declaration in the profile, not a file. A task names one with `agentPreset`.
+
+### How a task resolves its configuration
+
+Each task's child Session is started from four layers, and a value from a later layer wins:
+
+| Layer | Set where | Scope |
+|---|---|---|
+| 1. plugin | the `pipeline` row's `defaultProvider` | every task on the host |
+| 2. template | the version's `defaults` block | every task of that template version |
+| 3. task | a task's own `agent`, `model`, `reasoningEffort`, `maxTokens`, `agentPreset` | that node |
+| 4. run | `pipeline_run`'s `agent` | every task of that run, provider only |
+
+So the answer to "where do I configure this pipeline" is usually **the template's `defaults` block**, because that is the layer shared by a template's nodes and versioned with them. Use a task override only where a node genuinely differs — a cheap model for triage, a strong one for the draft. Use the run override to move a whole run onto another provider without editing the template.
+
+Provider cascades through all four layers; the other knobs cascade through layers 2 and 3 only. A run cannot move every node onto one model, because a template that deliberately routes different nodes to different models would silently lose that routing.
+
+Every resolved field keeps its provenance, and the template page's **Config** tab shows it per node: the effective value plus which layer supplied it. That tab also shows the template version as the copyable JSON `pipeline_template` accepts.
+
+A template may name a provider/model/preset combination the host cannot honour; that is checked before any task starts (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`). It cannot, however, know whether a *model id* is callable on the provider's wire API — that failure surfaces on the task, whose `error` now carries the provider's own message (for example "model X must be called via /provider/v1/messages").
 
 Set these on the `pipeline` row in `cordis.yml`. Providers named in a template must be registered on the host, otherwise `startRun` fails with `PIPELINE_PROVIDER_UNAVAILABLE` before any task starts. `defaultProvider` names that registered Session provider: `spawn` is the plain new-Session backend, while ACP-backed providers launch an external agent (Codex, Claude Code) and exchange text. Naming `model` on a provider without model support fails with `PIPELINE_CAPABILITY_UNAVAILABLE`.
 
@@ -121,11 +150,13 @@ Each task prompt is JSON shaped like harness_framework's:
 { "do": "...", "input": { "params": { }, "upstream": { "<taskId>": "<output>" } }, "output": "..." }
 ```
 
-A task may also set `agent` to pick a different registered provider and `model` to run that Session on another model. Both are optional: without them the task uses the pipeline default provider and inherits the caller's model.
+A task may carry its own runtime configuration — `agent`, `model`, `reasoning_effort`, `max_tokens`, `agent_preset` — and a create may carry a `defaults` object with the same fields minus `agent`. Every field is optional; see [how a task resolves its configuration](#how-a-task-resolves-its-configuration) for what an omitted field falls back to. Because each task runs in its own Session, two nodes of one template can run on two different models.
 
 ## State
 
-Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`), persisted as `$DSH_HOME/storages/dsh_pipeline_templates.json`, so they survive Sessions and are shared by every Session on the host. Deleting that file clears every template.
+Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`, format v2, reading v1 rows), persisted as `$DSH_HOME/storages/dsh_pipeline_templates.json`, so they survive Sessions and are shared by every Session on the host. Deleting that file clears every template.
+
+A run records its **resolved per-task configuration** in its own `plugin:dsh-pipeline/run` record, so the run stays reproducible from its own log even after the template gains a newer version with different routing.
 
 Runs are appended to the owning Session's log as `plugin:dsh-pipeline/run`, `/task`, and `/status` records, and rebuilt by the `pipeline` Session projection. A run belongs to the Session that started it; `listRuns` never sees another Session's runs. The projection retains the newest 50 runs per Session.
 
@@ -140,9 +171,17 @@ A first-class main panel (sidebar icon, order 20, beside the host's own global p
 **Templates** — one card per template: name, id, description, current version, task count, version count, and a small strip of its nodes. Clicking a card opens the template:
 
 - a **version picker**, so any version ever committed can be inspected;
-- the version drawn as a **DAG** (see below);
+- two views of that version: its **DAG** (see below), and its **Config** tab;
 - a task table: id, dependencies, expected output, and any per-task provider or model;
 - every run of that template, with status, progress, start time, elapsed time, and a jump to the owning Session.
+
+The **Config** tab is the answer to "what is this pipeline actually configured to do, and where does each value come from":
+
+- the version as a **copyable JSON document** — the same shape `pipeline_template` accepts, so it can be edited and appended as a new version;
+- an **effective per-node table**: for every node, each runtime field's resolved value and a tag naming the layer that supplied it (`plugin default`, `template`, `task`);
+- the **resolution order** spelled out, so the cascade is not folklore.
+
+The page recomputes the resolution client-side, so it works for a version that has never run; a run's own stored configuration is read from the catalog for the run detail.
 
 **Instances** — every run on this host, newest first: run id, session, template and version, status, `done/total` with a progress meter, start time, elapsed time, and two actions (open the run, open its session). A status chip row filters the table.
 

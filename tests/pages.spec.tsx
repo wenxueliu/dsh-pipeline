@@ -157,7 +157,7 @@ describe('TemplatesView', () => {
 
   it('opens a template detail with its DAG and task table', async () => {
     catalog.fetchTemplates.mockResolvedValue(templates)
-    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run] })
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run], defaults: { defaultProvider: 'spawn' } })
     const container = await mount(
       <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
     )
@@ -265,7 +265,7 @@ describe('RunsView', () => {
 describe('localized copy', () => {
   it('renders no unfilled placeholder anywhere on the page', async () => {
     catalog.fetchTemplates.mockResolvedValue(templates)
-    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run] })
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run], defaults: { defaultProvider: 'spawn' } })
     catalog.fetchRuns.mockResolvedValue([run])
     catalog.fetchRunDetail.mockResolvedValue({ run, template: templates[0] })
 
@@ -293,5 +293,117 @@ describe('localized copy', () => {
     // would pass against the loading state alone.
     expect(runsPage.textContent).toContain(en['runs.graphTitle'])
     expect(runsPage.textContent).not.toMatch(/\{\w+\}/u)
+  })
+})
+
+describe('template configuration view', () => {
+  const configured: TemplateSummaryView = {
+    id: 'tpl-cfg',
+    name: 'routed',
+    currentVersion: 1,
+    versions: [{
+      version: 1,
+      defaults: { provider: 'acp', model: 'shared-model' },
+      tasks: [
+        { id: 'plan', do: 'Plan it', dependsOn: [], output: 'plan' },
+        { id: 'code', do: 'Write it', dependsOn: ['plan'], model: 'fast-model', agentPreset: 'coder' },
+      ],
+    }],
+  }
+
+  const openConfig = async (template: TemplateSummaryView, defaultProvider = 'spawn') => {
+    catalog.fetchTemplates.mockResolvedValue([template])
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template,
+      runs: [],
+      defaults: { defaultProvider },
+    })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    await act(async () => {
+      (container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    const configTab = [...container.querySelectorAll('.dsh-pipeline-tab')]
+      .find(tab => tab.textContent === en['config.tab']) as HTMLButtonElement
+    await act(async () => { configTab.click(); await Promise.resolve() })
+    return container
+  }
+
+  it('shows the authored JSON as a copyable document', async () => {
+    const container = await openConfig(configured)
+    const raw = container.querySelector('.dsh-pipeline-configRaw')?.textContent ?? ''
+    // It is the shape pipeline_template accepts, so it round-trips as a version.
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    expect(parsed.template_id).toBe('tpl-cfg')
+    expect(parsed.defaults).toEqual({ provider: 'acp', model: 'shared-model' })
+    const tasks = parsed.tasks as Array<Record<string, unknown>>
+    expect(tasks[1]).toMatchObject({ id: 'code', model: 'fast-model', agentPreset: 'coder' })
+    expect(tasks[0]?.depends_on).toBeUndefined()
+  })
+
+  it('resolves each node against defaults and names the layer', async () => {
+    const container = await openConfig(configured)
+    const rows = [...container.querySelectorAll('.dsh-pipeline-config table tbody tr')]
+    expect(rows).toHaveLength(2)
+    const cells = (row: Element) => [...row.querySelectorAll('td')].map(td => ({
+      text: td.textContent?.replace(/\s+/g, ' ').trim(),
+      layer: td.querySelector('[data-layer]')?.getAttribute('data-layer'),
+    }))
+
+    const plan = cells(rows[0] as Element)
+    // id, provider, model, reasoningEffort, maxTokens, agentPreset
+    expect(plan[1]).toMatchObject({ layer: 'template' })
+    expect(plan[1]?.text).toContain('acp')
+    expect(plan[1]?.text).toContain(en['config.layer.template'])
+    expect(plan[2]?.text).toContain('shared-model')
+    expect(plan[2]).toMatchObject({ layer: 'template' })
+
+    const code = cells(rows[1] as Element)
+    expect(code[2]?.text).toContain('fast-model')
+    expect(code[2]).toMatchObject({ layer: 'task' })
+    expect(code[5]).toMatchObject({ layer: 'task' })
+    // Unset fields read as absent, never as a fabricated value.
+    expect(code[3]?.text).toBe('—')
+  })
+
+  it('shows the plugin default as the bottom layer', async () => {
+    const container = await openConfig(configured, 'codex')
+    const layers = [...container.querySelectorAll('.dsh-pipeline-configLayers li')]
+      .map(li => li.textContent ?? '')
+    expect(layers[0]).toContain('codex')
+    expect(layers).toHaveLength(4)
+  })
+
+  it('renders an older version that predates defaults', async () => {
+    const legacy: TemplateSummaryView = {
+      id: 'tpl-old',
+      name: 'legacy',
+      currentVersion: 1,
+      versions: [{ version: 1, tasks: [{ id: 'solo', do: 'Do it', dependsOn: [] }] }],
+    }
+    const container = await openConfig(legacy)
+    const raw = JSON.parse(container.querySelector('.dsh-pipeline-configRaw')?.textContent ?? '{}') as Record<string, unknown>
+    expect(raw.defaults).toBeUndefined()
+    const row = container.querySelector('.dsh-pipeline-config table tbody tr') as Element
+    // Only the plugin default resolves; everything else stays unset.
+    expect(row.textContent).toContain('spawn')
+    expect(row.textContent).toContain('—')
+  })
+
+  it('keeps the graph one click away', async () => {
+    const container = await openConfig(configured)
+    expect(container.querySelector('.dsh-pipeline-dagSvg')).toBeNull()
+    const graphTab = [...container.querySelectorAll('.dsh-pipeline-tab')]
+      .find(tab => tab.textContent === en['templates.graphTitle']) as HTMLButtonElement
+    await act(async () => { graphTab.click(); await Promise.resolve() })
+    expect(container.querySelector('.dsh-pipeline-dagSvg')).not.toBeNull()
+    expect(container.querySelectorAll('.dsh-pipeline-dagNode')).toHaveLength(2)
+  })
+
+  it('renders no unfilled placeholder in the config view', async () => {
+    const container = await openConfig(configured)
+    expect(container.textContent).not.toMatch(/\{\w+\}/u)
   })
 })

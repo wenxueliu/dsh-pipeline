@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { IconSearchOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { fetchTemplateDetail, fetchTemplates } from './catalog.ts'
 import type { Translate } from './contract.ts'
+import { ConfigView } from './ConfigView.tsx'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
@@ -194,7 +195,7 @@ export interface TemplateDetailViewProps {
 type DetailState =
   | { status: 'loading' }
   | { status: 'failed'; message: string }
-  | { status: 'ready'; template: TemplateSummaryView; runs: IndexedRunView[] }
+  | { status: 'ready'; template: TemplateSummaryView; runs: IndexedRunView[]; defaultProvider: string }
 
 /**
  * One template: version picker, its DAG, the task table, and its runs.
@@ -204,6 +205,7 @@ type DetailState =
 function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSession }: TemplateDetailViewProps) {
   const [state, setState] = useState<DetailState>({ status: 'loading' })
   const [version, setVersion] = useState<number | undefined>(undefined)
+  const [view, setView] = useState<'graph' | 'config'>('graph')
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -211,7 +213,12 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
     setState({ status: 'loading' })
     fetchTemplateDetail(templateId, controller.signal)
       .then(detail => {
-        setState({ status: 'ready', template: detail.template, runs: detail.runs })
+        setState({
+          status: 'ready',
+          template: detail.template,
+          runs: detail.runs,
+          defaultProvider: detail.defaults.defaultProvider,
+        })
         setVersion(undefined)
       })
       .catch((error: unknown) => {
@@ -244,7 +251,7 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
     )
   }
 
-  const { template, runs } = state
+  const { template, runs, defaultProvider } = state
   const current = version ?? template.currentVersion
   const selectedVersion = template.versions.find(item => item.version === current)
     ?? template.versions[template.versions.length - 1]
@@ -295,18 +302,43 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
         </div>
       </dl>
 
-      <section className="dsh-pipeline-section">
-        <header className="dsh-pipeline-sectionHead">
-          <h2 className="dsh-pipeline-sectionTitle">{t('templates.graphTitle')}</h2>
-          <p className="dsh-pipeline-sectionHint">{t('templates.graphHint')}</p>
-        </header>
-        <DagGraph
-          tasks={graphTasks}
-          t={t}
-          exportName={`${template.id}-v${String(current)}`}
-          note={agents.size === 0 ? null : <span className="dsh-pipeline-dagNote">agent · {[...agents].join(', ')}</span>}
-        />
-      </section>
+      <nav className="dsh-pipeline-tabs dsh-pipeline-inlineTabs" aria-label={template.name}>
+        <button
+          type="button"
+          className="dsh-pipeline-tab"
+          role="tab"
+          aria-selected={view === 'graph'}
+          onClick={() => { setView('graph') }}
+        >
+          {t('templates.graphTitle')}
+        </button>
+        <button
+          type="button"
+          className="dsh-pipeline-tab"
+          role="tab"
+          aria-selected={view === 'config'}
+          onClick={() => { setView('config') }}
+        >
+          {t('config.tab')}
+        </button>
+      </nav>
+
+      {view === 'graph'
+        ? (
+          <section className="dsh-pipeline-section">
+            <header className="dsh-pipeline-sectionHead">
+              <h2 className="dsh-pipeline-sectionTitle">{t('templates.graphTitle')}</h2>
+              <p className="dsh-pipeline-sectionHint">{t('templates.graphHint')}</p>
+            </header>
+            <DagGraph
+              tasks={graphTasks}
+              t={t}
+              exportName={`${template.id}-v${String(current)}`}
+              note={agents.size === 0 ? null : <span className="dsh-pipeline-dagNote">agent · {[...agents].join(', ')}</span>}
+            />
+          </section>
+        )
+        : <ConfigView t={t} template={template} version={selectedVersion} defaultProvider={defaultProvider} />}
 
       <section className="dsh-pipeline-section">
         <header className="dsh-pipeline-sectionHead">

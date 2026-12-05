@@ -23,6 +23,10 @@ export interface TaskView {
   dependsOn: string[]
   /** Subagent provider this task ran on, when the template overrode the run default. */
   agent?: string
+  /** Model this task's child was started with, when it set one. */
+  model?: string
+  /** Agent preset this task's child was started with, when it selected one. */
+  agentPreset?: string
   childSessionId?: string
   output?: string
   error?: string
@@ -52,18 +56,35 @@ export interface TaskDefinitionView {
   /** The work the child agent must perform. */
   do: string
   dependsOn: string[]
-  /** Subagent provider override; absent uses the run default. */
+  /** Subagent provider override; absent uses the template default, then the plugin default. */
   agent?: string
   /** Model override for this task's child Session. */
   model?: string
+  /** Adapter-owned reasoning effort. */
+  reasoningEffort?: string
+  /** Per-request output-token cap. */
+  maxTokens?: number
+  /** Agent preset id for this task's child composition. */
+  agentPreset?: string
   /** Expected artifact, passed to the child as guidance. */
   output?: string
+}
+
+/** A template version's shared runtime defaults, as the browser reads them. */
+export interface TaskDefaultsView {
+  provider?: string
+  model?: string
+  reasoningEffort?: string
+  maxTokens?: number
+  agentPreset?: string
 }
 
 /** One immutable template version. */
 export interface TemplateVersionView {
   version: number
   tasks: TaskDefinitionView[]
+  /** Defaults this version's tasks inherit for unset runtime fields. */
+  defaults?: TaskDefaultsView
   /** Epoch milliseconds the version was committed, when the Host reports it. */
   createdAt?: number
 }
@@ -106,6 +127,8 @@ export interface IndexedRunView {
 export interface TemplateDetailView {
   template: TemplateSummaryView
   runs: IndexedRunView[]
+  /** The plugin's own defaults: the bottom layer of the configuration cascade. */
+  defaults: { defaultProvider: string }
 }
 
 /** One run detail payload: the run plus the template it was started from. */
@@ -198,6 +221,8 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
   if (id === undefined || status === undefined || !TASK_STATUSES.has(status)) return undefined
   const title = text(value.title)
   const agent = text(value.agent)
+  const model = text(value.model)
+  const agentPreset = text(value.agentPreset)
   const output = text(value.output)
   const error = text(value.error)
   return {
@@ -206,6 +231,8 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
     dependsOn: strings(value.depends_on),
     ...title === undefined ? {} : { title },
     ...agent === undefined ? {} : { agent },
+    ...model === undefined ? {} : { model },
+    ...agentPreset === undefined ? {} : { agentPreset },
     ...output === undefined ? {} : { output },
     ...error === undefined ? {} : { error },
   }
@@ -281,6 +308,9 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
     if (id === undefined || task === undefined) continue
     const agent = text(entry.agent)
     const model = text(entry.model)
+    const reasoningEffort = text(entry.reasoningEffort)
+    const maxTokens = count(entry.maxTokens)
+    const agentPreset = text(entry.agentPreset)
     const output = text(entry.output)
     tasks.push({
       id,
@@ -288,12 +318,44 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
       dependsOn: strings(entry.depends_on),
       ...agent === undefined ? {} : { agent },
       ...model === undefined ? {} : { model },
+      ...reasoningEffort === undefined ? {} : { reasoningEffort },
+      ...maxTokens === undefined ? {} : { maxTokens },
+      ...agentPreset === undefined ? {} : { agentPreset },
       ...output === undefined ? {} : { output },
     })
   }
   if (tasks.length === 0) return undefined
   const createdAt = count(value.createdAt)
-  return { version, tasks, ...createdAt === undefined ? {} : { createdAt } }
+  const defaults = readDefaults(value.defaults)
+  return {
+    version,
+    tasks,
+    ...defaults === undefined ? {} : { defaults },
+    ...createdAt === undefined ? {} : { createdAt },
+  }
+}
+
+/**
+ * Narrow a version's shared runtime defaults.
+ * @param value - the raw `defaults` object.
+ * @returns the defaults with only usable fields, or `undefined` when it declares none.
+ */
+function readDefaults(value: unknown): TaskDefaultsView | undefined {
+  if (!isRecord(value)) return undefined
+  const provider = text(value.provider)
+  const model = text(value.model)
+  const reasoningEffort = text(value.reasoningEffort)
+  const maxTokens = count(value.maxTokens)
+  const agentPreset = text(value.agentPreset)
+  if (provider === undefined && model === undefined && reasoningEffort === undefined
+    && maxTokens === undefined && agentPreset === undefined) return undefined
+  return {
+    ...provider === undefined ? {} : { provider },
+    ...model === undefined ? {} : { model },
+    ...reasoningEffort === undefined ? {} : { reasoningEffort },
+    ...maxTokens === undefined ? {} : { maxTokens },
+    ...agentPreset === undefined ? {} : { agentPreset },
+  }
 }
 
 /**
@@ -352,7 +414,14 @@ export function readTemplateDetail(value: unknown): TemplateDetailView | undefin
     const run = readIndexedRun(entry)
     if (run !== undefined) runs.push(run)
   }
-  return { template, runs }
+  const defaultProvider = isRecord(value.defaults) ? text(value.defaults.defaultProvider) : undefined
+  return {
+    template,
+    runs,
+    // A Host that speaks an older payload cannot name its default; `spawn` is the
+    // plugin's own documented default, so the view stays useful either way.
+    defaults: { defaultProvider: defaultProvider ?? 'spawn' },
+  }
 }
 
 /**

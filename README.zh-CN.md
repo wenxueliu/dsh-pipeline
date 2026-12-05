@@ -100,13 +100,42 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 
 ## 配置
 
+配置分三层，先分清“哪一层的值该放哪”，再决定放哪里。
+
+### 流水线自己的配置放在哪
+
+**流水线自身的配置是数据，不是磁盘上的文件。** 模板是版本化的任务图，存在宿主的 `dsh_pipeline_templates` storage domain 里；每个版本带任务列表和一个 `defaults` 块。你通过对话让智能体写（`pipeline_template`），在模板页面的 **配置** 标签页里读。**刻意不提供**流水线 YAML 目录：一个磁盘文件会额外需要自己的加载器、校验、热重载，并在 UI 已经展示的版本化目录之外再造一个事实来源。
+
+**插件自身的开关**是 `cordis.yml` 里 `pipeline` 那一行：
+
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `defaultProvider` | `spawn` | 未指定 `agent` 的任务所使用的会话 provider |
+| `defaultProvider` | `spawn` | 既没写 `agent` 也没模板默认时使用的会话 provider |
 | `maxConcurrentTasks` | `4` | 同时执行的任务数 |
-| `taskTimeoutMs` | `7_200_000` | 单个任务的墙钟时间上限 |
+| `taskTimeoutMs` | `7_200_000` | 单任务墙钟上限 |
 
-在 `cordis.yml` 的 `pipeline` 行上设置这些字段。模板中指定的 provider 必须在宿主上注册，否则 `startRun` 会在任何任务开始前以 `PIPELINE_PROVIDER_UNAVAILABLE` 失败。`defaultProvider` 指定这个已注册的会话 provider：`spawn` 是纯新会话后端，ACP provider 会拉起外部 agent（Codex、Claude Code）并交换文本。在不支持模型覆盖的 provider 上指定 `model`，会以 `PIPELINE_CAPABILITY_UNAVAILABLE` 失败。
+`defaultProvider` 指定一个已注册的会话 provider：`spawn` 是纯新会话后端，ACP provider 会拉起外部 agent（Codex、Claude Code）并交换文本。
+
+**任务子会话的组合**是第三件事，由 DSH 负责：Agent preset 是 Cordis 插件行（`@deepseek-ai/dsh-agent-preset`），通过 bundle patch 声明、用 `plugin_manager` 安装。preset registry 既不扫描目录也不接受 preset 路径——preset 是 profile 里的一条声明，不是文件。任务用 `agentPreset` 引用它。
+
+### 一个任务如何解析配置
+
+每个任务的子会话由四层解析，后一层覆盖前一层：
+
+| 层 | 在哪设置 | 作用范围 |
+|---|---|---|
+| 1. 插件 | `pipeline` 行的 `defaultProvider` | 本宿主所有任务 |
+| 2. 模板 | 该版本的 `defaults` 块 | 该模板该版本的所有任务 |
+| 3. 节点 | 节点自己的 `agent`、`model`、`reasoningEffort`、`maxTokens`、`agentPreset` | 该节点 |
+| 4. 运行 | `pipeline_run` 的 `agent` | 该次运行的所有任务，仅 provider |
+
+所以“这条流水线到底该在哪配”的答案通常是**模板的 `defaults` 块**：它是一模板内各节点共享、且与节点一起版本化的那一层。只有当某个节点真的不同时才用节点覆盖——分诊用便宜的模型、成稿用强的。想在不改模板的前提下把整次运行换到另一个 provider，用运行覆盖。
+
+provider 会贯穿全部四层；其余开关只走第 2、3 层。一次运行不能把所有节点换到同一个模型，否则模板刻意做的差异化路由会被悄悄抹掉。
+
+每个解析出的字段都保留来源，模板页面的 **配置** 标签页逐节点展示：生效值 + 由哪一层提供。同一标签页还展示该版本的可复制 JSON——就是 `pipeline_template` 接受的形式。
+
+模板可能指定宿主无法满足的 provider/model/preset 组合，这在任何任务启动前就会被检查（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`）。但它无法预知某个**模型 id** 能否在 provider 的接口形态上被调用——那种失败会落在任务上，其 `error` 现在携带 provider 自己的原文（例如“model X must be called via /provider/v1/messages”）。
 
 ## 工具
 
@@ -120,11 +149,13 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 { "do": "...", "input": { "params": { }, "upstream": { "<taskId>": "<output>" } }, "output": "..." }
 ```
 
-任务还可以用 `agent` 选择不同的已注册 provider，用 `model` 指定该会话使用的模型；两者都可省略，省略时使用流水线默认 provider 并继承调用方的模型。
+任务可以带自己的运行时配置——`agent`、`model`、`reasoning_effort`、`max_tokens`、`agent_preset`；create 还可以带一个 `defaults` 对象，字段相同但不含 `agent`。每个字段都可省略；省略后回退到哪一层，见 [一个任务如何解析配置](#一个任务如何解析配置)。由于每个任务在独立会话中运行，一条模板里的两个节点可以跑在两个不同模型上。
 
 ## 状态
 
-模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`）中，落盘为 `$DSH_HOME/storages/dsh_pipeline_templates.json`，因此能跨 Session 存活，并由宿主上的每个 Session 共享。删除这个文件等于清空所有模板。
+模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`，格式 v2，仍可读 v1 行）中，落盘为 `$DSH_HOME/storages/dsh_pipeline_templates.json`，因此能跨 Session 存活，并由宿主上的每个 Session 共享。删除这个文件等于清空所有模板。
+
+一次运行会把自己的**已解析逐任务配置**写进它自己的 `plugin:dsh-pipeline/run` 记录，因此即使模板之后追加了路由不同的新版本，这次运行仍可从它自己的日志复现。
 
 run 会以 `plugin:dsh-pipeline/run`、`/task` 和 `/status` 记录追加到所属 Session 的日志，并由 `pipeline` Session projection 重建。一个 run 属于启动它的 Session；`listRuns` 永远看不到其他 Session 的 run。projection 每个 Session 保留最新的 50 个 run。
 
@@ -139,9 +170,17 @@ run 会以 `plugin:dsh-pipeline/run`、`/task` 和 `/status` 记录追加到所�
 **模板** —— 每个模板一张卡片：名称、id、描述、当前版本、节点数、版本数，以及一小条节点预览。点卡片进入模板详情：
 
 - **版本选择器**，任何曾经提交过的版本都能查看；
-- 该版本以 **DAG** 展示；
+- 该版本的两个视图：**DAG**（见下）与 **配置** 标签页；
 - 任务表：id、依赖、预期产物，以及每个任务的 provider 或 model；
 - 该模板的每一次运行：状态、进度、开始时间、耗时，并可跳到所属会话。
+
+**配置** 标签页回答“这条流水线实际配置成什么样、每个值从哪来”：
+
+- 该版本的可**复制 JSON 文档**——就是 `pipeline_template` 接受的形式，可以改完作为新版本追加；
+- **逐节点的生效配置表**：每个节点的每个运行时字段，解析后的值，以及标明来源层的标签（`插件默认`、`模板默认`、`节点覆盖`）；
+- 写清楚**解析顺序**，让这套级联不是口耳相传的规矩。
+
+页面在客户端重算解析结果，因此从未运行过的版本也能看；运行详情里的配置则读目录中该 run 自己存下的那份。
 
 **实例** —— 本宿主上的所有 run，最新优先：run id、会话、模板与版本、状态、`done/total` 与进度条、开始时间、耗时，以及两个操作（打开该 run、打开所属会话）。顶部状态筛选可过滤表格。
 

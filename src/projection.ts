@@ -24,6 +24,10 @@ const taskViewSchema = z.object({
   depends_on: z.array(z.string().min(1)).optional(),
   /** Subagent provider this task runs on, when the template overrides the run default. */
   agent: z.string().optional(),
+  /** Model this task's child was started with, when it overrode the default. */
+  model: z.string().optional(),
+  /** Agent preset this task's child was started with, when it selected one. */
+  agentPreset: z.string().optional(),
   childSessionId: z.string().min(1).optional(),
   output: z.string().optional(),
   error: z.string().optional(),
@@ -76,6 +80,8 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
   const childSessionId = data.childSessionId ?? previous?.childSessionId
   const dependsOn = data.dependsOn ?? previous?.depends_on
   const agent = data.agent ?? previous?.agent
+  const model = data.model ?? previous?.model
+  const agentPreset = data.agentPreset ?? previous?.agentPreset
   const title = data.title ?? previous?.title
   const next: ProjectedTask = {
     id: data.taskId,
@@ -83,6 +89,8 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
     ...title === undefined ? {} : { title },
     ...dependsOn === undefined ? {} : { depends_on: dependsOn },
     ...agent === undefined ? {} : { agent },
+    ...model === undefined ? {} : { model },
+    ...agentPreset === undefined ? {} : { agentPreset },
     ...childSessionId === undefined ? {} : { childSessionId },
     ...data.output === undefined ? {} : { output: data.output },
     ...data.error === undefined ? {} : { error: data.error },
@@ -153,8 +161,8 @@ export function createProjection(): ProjectionDefinition<'pipeline', PipelineSta
 } {
   return {
     key: 'pipeline',
-    // 3: task views carry their dependency edges and provider.
-    stateVersion: 3,
+    // 4: task views carry the resolved model and agent preset too.
+    stateVersion: 4,
     stateSchema,
     wire: {
       viewSchema: stateSchema.omit({ sessionId: true, inherited: true }),

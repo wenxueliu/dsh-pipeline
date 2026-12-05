@@ -43,6 +43,8 @@ export interface TemplateDetailPayload {
   template: TemplateView
   /** Runs of this template, newest first. */
   runs: RunIndexRecord[]
+  /** The plugin's own defaults, so the page can resolve a task with no override. */
+  defaults: { defaultProvider: string }
 }
 
 /** Everything one run detail view needs. */
@@ -136,6 +138,8 @@ export async function handleCatalogRequest(pipelines: PipelineService, request: 
     return json({
       template,
       runs: pipelines.listIndexedRuns(MAX_INDEXED_RUNS).filter(run => run.templateId === id),
+      // The effective-config view needs the bottom layer of the cascade.
+      defaults: { defaultProvider: pipelines.runtimeDefaults().defaultProvider },
     } satisfies TemplateDetailPayload)
   }
 
