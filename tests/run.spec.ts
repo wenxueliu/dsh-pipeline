@@ -26,7 +26,7 @@ function start(tasks: TaskDefinition[], execute: Executor, maxConcurrentTasks = 
 
 const settles = (outcome: TaskOutcome, ms = 5, id = ''): Executor =>
   (_task, _prompt, _signal, started) => new Promise(resolve => {
-    started(`child-${id}`)
+    started(`child-${id}`, 'spawn')
     setTimeout(() => resolve(outcome), ms)
   })
 
@@ -53,7 +53,7 @@ describe('DagRun', () => {
     const execute: Executor = (_task, _prompt, _signal, started) => new Promise(resolve => {
       active += 1
       peak = Math.max(peak, active)
-      started('child')
+      started('child', 'spawn')
       setTimeout(() => {
         active -= 1
         resolve({ output: 'done' })
@@ -82,7 +82,7 @@ describe('DagRun', () => {
 
   it('aborts in-flight tasks and skips the rest', async () => {
     const execute: Executor = (_task, _prompt, signal, started) => new Promise(resolve => {
-      started('child')
+      started('child', 'spawn')
       signal.addEventListener('abort', () => resolve({ error: 'run aborted' }), { once: true })
     })
     const { dag, transitions, finished } = start([task('a'), task('b'), task('c')], execute, 1)

@@ -1,7 +1,10 @@
 /**
- * Wire-side mirror of the `pipeline` Session projection. The projection's shape is
- * owned by the host; this module narrows the JSON delivered to the browser and
- * exposes only the fields the panel renders.
+ * Wire-side mirrors of everything the browser half reads: the `pipeline`
+ * Session projection, the read-only Host catalog, and one template's versions.
+ *
+ * Every shape is owned by the Host; this module narrows the JSON that reaches
+ * the browser and exposes only the fields the views render, dropping malformed
+ * rows instead of failing the whole payload.
  * @module dsh-pipeline/client/wire
  */
 
@@ -16,6 +19,10 @@ export interface TaskView {
   status: TaskStatus
   /** Display name; absent for runs recorded before titles were written. */
   title?: string
+  /** Task ids this task waits for; empty for a row recorded before edges were written. */
+  dependsOn: string[]
+  /** Subagent provider this task ran on, when the template overrode the run default. */
+  agent?: string
   childSessionId?: string
   output?: string
   error?: string
@@ -37,6 +44,74 @@ export interface RunView {
 /** The projection's wire view. */
 export interface PipelineView {
   runs: RunView[]
+}
+
+/** One task of a template version: the authored graph, without run state. */
+export interface TaskDefinitionView {
+  id: string
+  /** The work the child agent must perform. */
+  do: string
+  dependsOn: string[]
+  /** Subagent provider override; absent uses the run default. */
+  agent?: string
+  /** Model override for this task's child Session. */
+  model?: string
+  /** Expected artifact, passed to the child as guidance. */
+  output?: string
+}
+
+/** One immutable template version. */
+export interface TemplateVersionView {
+  version: number
+  tasks: TaskDefinitionView[]
+  /** Epoch milliseconds the version was committed, when the Host reports it. */
+  createdAt?: number
+}
+
+/** One template with every version ever created. */
+export interface TemplateSummaryView {
+  id: string
+  name: string
+  description?: string
+  currentVersion: number
+  versions: TemplateVersionView[]
+}
+
+/** One catalog row of the host-wide run index. */
+export interface IndexedTaskView {
+  id: string
+  status: TaskStatus
+  title?: string
+  dependsOn: string[]
+  agent?: string
+  output?: string
+  error?: string
+}
+
+/** One run of the host-wide catalog. */
+export interface IndexedRunView {
+  runId: string
+  sessionId: string
+  templateId: string
+  templateName: string
+  templateVersion: number
+  status: RunStatus
+  startedAt: number
+  endedAt?: number
+  params?: unknown
+  tasks: IndexedTaskView[]
+}
+
+/** One template detail payload: the template plus its runs. */
+export interface TemplateDetailView {
+  template: TemplateSummaryView
+  runs: IndexedRunView[]
+}
+
+/** One run detail payload: the run plus the template it was started from. */
+export interface RunDetailView {
+  run: IndexedRunView
+  template?: TemplateSummaryView
 }
 
 const TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'in_progress', 'done', 'failed', 'skipped'])
@@ -91,6 +166,7 @@ function readTask(value: unknown): TaskView | undefined {
   const status = text(value.status)
   if (id === undefined || status === undefined || !TASK_STATUSES.has(status)) return undefined
   const title = text(value.title)
+  const agent = text(value.agent)
   const childSessionId = text(value.childSessionId)
   const output = text(value.output)
   const error = text(value.error)
@@ -99,13 +175,197 @@ function readTask(value: unknown): TaskView | undefined {
   return {
     id,
     status: status as TaskStatus,
+    dependsOn: strings(value.depends_on),
     ...title === undefined ? {} : { title },
+    ...agent === undefined ? {} : { agent },
     ...childSessionId === undefined ? {} : { childSessionId },
     ...output === undefined ? {} : { output },
     ...error === undefined ? {} : { error },
     ...startedAt === undefined ? {} : { startedAt },
     ...endedAt === undefined ? {} : { endedAt },
   }
+}
+
+/**
+ * Narrow a catalog task row.
+ * @param value - one entry of a run's `tasks`.
+ * @returns the task, or `undefined` when it lacks a usable id or status.
+ */
+function readIndexedTask(value: unknown): IndexedTaskView | undefined {
+  if (!isRecord(value)) return undefined
+  const id = text(value.id)
+  const status = text(value.status)
+  if (id === undefined || status === undefined || !TASK_STATUSES.has(status)) return undefined
+  const title = text(value.title)
+  const agent = text(value.agent)
+  const output = text(value.output)
+  const error = text(value.error)
+  return {
+    id,
+    status: status as TaskStatus,
+    dependsOn: strings(value.depends_on),
+    ...title === undefined ? {} : { title },
+    ...agent === undefined ? {} : { agent },
+    ...output === undefined ? {} : { output },
+    ...error === undefined ? {} : { error },
+  }
+}
+
+/**
+ * Narrow one catalog run row. Every field is re-checked because the views index
+ * into the result; one malformed row drops only itself.
+ * @param value - one entry of a catalog payload.
+ * @returns the row, or `undefined` when it is not a usable run.
+ */
+export function readIndexedRun(value: unknown): IndexedRunView | undefined {
+  if (!isRecord(value)) return undefined
+  const runId = text(value.runId)
+  const sessionId = text(value.sessionId)
+  const templateId = text(value.templateId)
+  const templateVersion = count(value.templateVersion)
+  const startedAt = count(value.startedAt)
+  const status = text(value.status)
+  if (runId === undefined || sessionId === undefined || templateId === undefined) return undefined
+  if (templateVersion === undefined || startedAt === undefined || status === undefined) return undefined
+  if (!RUN_STATUSES.has(status)) return undefined
+  const tasks: IndexedTaskView[] = []
+  for (const task of Array.isArray(value.tasks) ? value.tasks : []) {
+    const parsed = readIndexedTask(task)
+    if (parsed !== undefined) tasks.push(parsed)
+  }
+  const templateName = text(value.templateName)
+  const endedAt = count(value.endedAt)
+  return {
+    runId,
+    sessionId,
+    templateId,
+    templateName: templateName ?? templateId,
+    templateVersion,
+    status: status as RunStatus,
+    startedAt,
+    ...endedAt === undefined ? {} : { endedAt },
+    ...value.params === undefined ? {} : { params: value.params },
+    tasks,
+  }
+}
+
+/**
+ * Narrow the `/api/dsh-pipeline/runs` payload.
+ * @param value - parsed JSON from the Host route.
+ * @returns the catalog rows, or `undefined` when the payload is not a catalog.
+ */
+export function readRunCatalog(value: unknown): IndexedRunView[] | undefined {
+  if (!isRecord(value) || !Array.isArray(value.runs)) return undefined
+  const runs: IndexedRunView[] = []
+  for (const entry of value.runs) {
+    const run = readIndexedRun(entry)
+    if (run !== undefined) runs.push(run)
+  }
+  return runs
+}
+
+/**
+ * Narrow one template version.
+ * @param value - one entry of a template's `versions`.
+ * @returns the version, or `undefined` when it has no usable task list.
+ */
+function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
+  if (!isRecord(value)) return undefined
+  const version = count(value.version)
+  if (version === undefined || !Array.isArray(value.tasks)) return undefined
+  const tasks: TaskDefinitionView[] = []
+  for (const entry of value.tasks) {
+    if (!isRecord(entry)) continue
+    const id = text(entry.id)
+    const task = text(entry.do)
+    if (id === undefined || task === undefined) continue
+    const agent = text(entry.agent)
+    const model = text(entry.model)
+    const output = text(entry.output)
+    tasks.push({
+      id,
+      do: task,
+      dependsOn: strings(entry.depends_on),
+      ...agent === undefined ? {} : { agent },
+      ...model === undefined ? {} : { model },
+      ...output === undefined ? {} : { output },
+    })
+  }
+  if (tasks.length === 0) return undefined
+  const createdAt = count(value.createdAt)
+  return { version, tasks, ...createdAt === undefined ? {} : { createdAt } }
+}
+
+/**
+ * Narrow one template.
+ * @param value - one entry of a template payload.
+ * @returns the template, or `undefined` when it has no usable version.
+ */
+export function readTemplate(value: unknown): TemplateSummaryView | undefined {
+  if (!isRecord(value)) return undefined
+  const id = text(value.id)
+  const name = text(value.name)
+  const currentVersion = count(value.currentVersion)
+  if (id === undefined || name === undefined || currentVersion === undefined) return undefined
+  const versions: TemplateVersionView[] = []
+  for (const entry of Array.isArray(value.versions) ? value.versions : []) {
+    const version = readTemplateVersion(entry)
+    if (version !== undefined) versions.push(version)
+  }
+  if (versions.length === 0) return undefined
+  const description = text(value.description)
+  return {
+    id,
+    name,
+    currentVersion,
+    versions,
+    ...description === undefined ? {} : { description },
+  }
+}
+
+/**
+ * Narrow the `/api/dsh-pipeline/templates` payload.
+ * @param value - parsed JSON from the Host route.
+ * @returns the templates, or `undefined` when the payload is not a catalog.
+ */
+export function readTemplateCatalog(value: unknown): TemplateSummaryView[] | undefined {
+  if (!isRecord(value) || !Array.isArray(value.templates)) return undefined
+  const templates: TemplateSummaryView[] = []
+  for (const entry of value.templates) {
+    const template = readTemplate(entry)
+    if (template !== undefined) templates.push(template)
+  }
+  return templates
+}
+
+/**
+ * Narrow one template detail payload.
+ * @param value - parsed JSON from the Host route.
+ * @returns the detail, or `undefined` when the payload is malformed.
+ */
+export function readTemplateDetail(value: unknown): TemplateDetailView | undefined {
+  if (!isRecord(value)) return undefined
+  const template = readTemplate(value.template)
+  if (template === undefined) return undefined
+  const runs: IndexedRunView[] = []
+  for (const entry of Array.isArray(value.runs) ? value.runs : []) {
+    const run = readIndexedRun(entry)
+    if (run !== undefined) runs.push(run)
+  }
+  return { template, runs }
+}
+
+/**
+ * Narrow one run detail payload.
+ * @param value - parsed JSON from the Host route.
+ * @returns the detail, or `undefined` when the run itself is malformed.
+ */
+export function readRunDetail(value: unknown): RunDetailView | undefined {
+  if (!isRecord(value)) return undefined
+  const run = readIndexedRun(value.run)
+  if (run === undefined) return undefined
+  const template = readTemplate(value.template)
+  return template === undefined ? { run } : { run, template }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -118,4 +378,14 @@ function text(value: unknown): string | undefined {
 
 function count(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function strings(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const entry of value) {
+    const item = text(entry)
+    if (item !== undefined) out.push(item)
+  }
+  return out
 }

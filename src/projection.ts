@@ -20,6 +20,10 @@ const taskViewSchema = z.object({
   status: z.enum(['pending', 'in_progress', 'done', 'failed', 'skipped']),
   /** Display name; absent for runs recorded before it was written. */
   title: z.string().optional(),
+  /** Task ids this task waits for; absent in runs recorded before v2. */
+  depends_on: z.array(z.string().min(1)).optional(),
+  /** Subagent provider this task runs on, when the template overrides the run default. */
+  agent: z.string().optional(),
   childSessionId: z.string().min(1).optional(),
   output: z.string().optional(),
   error: z.string().optional(),
@@ -70,11 +74,15 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
   // The child session id arrives once, with the activation's first transition;
   // the title only with the initial `pending` row.
   const childSessionId = data.childSessionId ?? previous?.childSessionId
+  const dependsOn = data.dependsOn ?? previous?.depends_on
+  const agent = data.agent ?? previous?.agent
   const title = data.title ?? previous?.title
   const next: ProjectedTask = {
     id: data.taskId,
     status: data.status,
     ...title === undefined ? {} : { title },
+    ...dependsOn === undefined ? {} : { depends_on: dependsOn },
+    ...agent === undefined ? {} : { agent },
     ...childSessionId === undefined ? {} : { childSessionId },
     ...data.output === undefined ? {} : { output: data.output },
     ...data.error === undefined ? {} : { error: data.error },
@@ -145,8 +153,8 @@ export function createProjection(): ProjectionDefinition<'pipeline', PipelineSta
 } {
   return {
     key: 'pipeline',
-    // 2: task views carry a display title.
-    stateVersion: 2,
+    // 3: task views carry their dependency edges and provider.
+    stateVersion: 3,
     stateSchema,
     wire: {
       viewSchema: stateSchema.omit({ sessionId: true, inherited: true }),

@@ -1,0 +1,297 @@
+/**
+ * Page-level render tests: the template list, a template detail with its DAG,
+ * the run list, and a run detail.
+ *
+ * These mount into a real DOM so effects run — the pages load their catalog in
+ * an effect, so a static render would only ever see the loading state. The
+ * catalog client is stubbed, so no network is involved.
+ */
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import type { ReactElement } from 'react'
+import { en } from '../src/client/locales.ts'
+import type { PipelineKey } from '../src/client/locales.ts'
+import type { IndexedRunView, TemplateSummaryView } from '../src/client/wire.ts'
+
+// React only batches into a test-friendly queue when it is told it runs under a
+// test; without the flag every `act` warns.
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+const t = (key: PipelineKey) => en[key]
+
+// The primitives package cannot load under Node: it imports its own CSS modules
+// and peer packages. These views use it for icons only.
+vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
+  IconChevronDownOutlineRegular: () => <span aria-hidden>▾</span>,
+  IconChevronUpOutlineRegular: () => <span aria-hidden>▴</span>,
+  IconDownloadOutlineRegular: () => <span aria-hidden>⤓</span>,
+  IconFullscreenOutlineRegular: () => <span aria-hidden>⛶</span>,
+  IconRefreshOutlineRegular: () => <span aria-hidden>↻</span>,
+  IconSearchOutlineRegular: () => <span aria-hidden>⌕</span>,
+  IconChecklistOutlineRegular: () => <span aria-hidden>☑</span>,
+}))
+
+const catalog = vi.hoisted(() => ({
+  fetchTemplates: vi.fn(),
+  fetchTemplateDetail: vi.fn(),
+  fetchRuns: vi.fn(),
+  fetchRunDetail: vi.fn(),
+}))
+
+vi.mock('../src/client/catalog.ts', () => ({
+  CatalogError: class CatalogError extends Error {},
+  fetchTemplates: catalog.fetchTemplates,
+  fetchTemplateDetail: catalog.fetchTemplateDetail,
+  fetchRuns: catalog.fetchRuns,
+  fetchRunDetail: catalog.fetchRunDetail,
+}))
+
+const { TemplatesView } = await import('../src/client/TemplatesView.tsx')
+const { RunsView } = await import('../src/client/RunsView.tsx')
+const { WorkflowsPage } = await import('../src/client/WorkflowsPage.tsx')
+
+const templates: TemplateSummaryView[] = [{
+  id: 'tpl-1',
+  name: 'tech-article',
+  description: 'research, draft, review',
+  currentVersion: 2,
+  versions: [
+    { version: 1, tasks: [{ id: 'research', do: 'Research cooling', dependsOn: [] }] },
+    {
+      version: 2,
+      tasks: [
+        { id: 'research', do: 'Research cooling', dependsOn: [], output: 'notes' },
+        { id: 'draft', do: 'Draft 800 words', dependsOn: ['research'], agent: 'acp' },
+        { id: 'factcheck', do: 'Check claims', dependsOn: ['draft'] },
+      ],
+    },
+  ],
+}]
+
+const run: IndexedRunView = {
+  runId: 'run-1',
+  sessionId: 'session-1',
+  templateId: 'tpl-1',
+  templateName: 'tech-article',
+  templateVersion: 2,
+  status: 'running',
+  startedAt: Date.now() - 4_000,
+  params: { topic: 'cooling' },
+  tasks: [
+    { id: 'research', status: 'done', title: 'Research cooling', dependsOn: [], output: 'notes' },
+    { id: 'draft', status: 'in_progress', title: 'Draft 800 words', dependsOn: ['research'], agent: 'acp' },
+    { id: 'factcheck', status: 'pending', title: 'Check claims', dependsOn: ['draft'] },
+  ],
+}
+
+/** Mount into a detached container and let the effects settle. */
+async function mount(element: ReactElement): Promise<HTMLElement> {
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  await act(async () => {
+    root.render(element)
+    // Two ticks: one for the pending fetch, one for the state update it causes.
+    await Promise.resolve()
+  })
+  return container
+}
+
+afterEach(() => {
+  document.body.innerHTML = ''
+  vi.clearAllMocks()
+})
+
+describe('WorkflowsPage', () => {
+  it('opens on the template tab with both tabs offered', async () => {
+    catalog.fetchTemplates.mockResolvedValue(templates)
+    const container = await mount(<WorkflowsPage t={t} openSession={() => undefined} />)
+    const tabs = [...container.querySelectorAll('.dsh-pipeline-tab')]
+    expect(tabs.map(tab => tab.textContent)).toEqual([en['workflows.tabTemplates'], en['workflows.tabRuns']])
+    expect(tabs[0]?.getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('switches to the instance tab on click', async () => {
+    catalog.fetchTemplates.mockResolvedValue(templates)
+    catalog.fetchRuns.mockResolvedValue([run])
+    const container = await mount(<WorkflowsPage t={t} openSession={() => undefined} />)
+    const runsTab = [...container.querySelectorAll('.dsh-pipeline-tab')][1] as HTMLElement
+    await act(async () => { runsTab.click(); await Promise.resolve() })
+    expect(container.textContent).toContain('run-1')
+    expect(container.textContent).toContain(en['runs.colTemplate'])
+  })
+})
+
+describe('TemplatesView', () => {
+  it('lists templates with version, task, and description', async () => {
+    catalog.fetchTemplates.mockResolvedValue(templates)
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    const text = container.textContent ?? ''
+    expect(text).toContain('tech-article')
+    expect(text).toContain('research, draft, review')
+    expect(text).toContain('tpl-1')
+    expect(text).toContain('Current v2')
+    expect(text).toContain('3 tasks')
+    expect(text).toContain('2 versions')
+    expect(container.querySelectorAll('.dsh-pipeline-miniNode')).toHaveLength(3)
+  })
+
+  it('offers a search box that filters the cards', async () => {
+    catalog.fetchTemplates.mockResolvedValue(templates)
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    const input = container.querySelector('input[type="search"]') as HTMLInputElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    await act(async () => {
+      setter?.call(input, 'zzz-no-match')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await Promise.resolve()
+    })
+    expect(container.querySelectorAll('.dsh-pipeline-card')).toHaveLength(0)
+  })
+
+  it('opens a template detail with its DAG and task table', async () => {
+    catalog.fetchTemplates.mockResolvedValue(templates)
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run] })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    const card = container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement
+    await act(async () => { card.click(); await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['templates.graphTitle'])
+    // Three nodes of v2, with their authored edges.
+    expect(container.querySelectorAll('.dsh-pipeline-dagNode')).toHaveLength(3)
+    expect(container.querySelectorAll('.dsh-pipeline-dagEdge')).toHaveLength(2)
+    expect(text).toContain(en['templates.runsTitle'])
+    expect(text).toContain('run-1')
+    // The version picker can show the older, single-task version.
+    const chips = [...container.querySelectorAll('.dsh-pipeline-versionChip')] as HTMLElement[]
+    expect(chips).toHaveLength(2)
+    await act(async () => { chips[0]?.click(); await Promise.resolve() })
+    expect(container.querySelectorAll('.dsh-pipeline-dagNode')).toHaveLength(1)
+  })
+
+  it('shows the empty state on an empty host', async () => {
+    catalog.fetchTemplates.mockResolvedValue([])
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    expect(container.textContent).toContain(en['templates.empty'])
+    expect(container.textContent).toContain(en['templates.emptyHint'])
+  })
+
+  it('shows a retryable failure when the catalog cannot be read', async () => {
+    catalog.fetchTemplates.mockRejectedValue(new Error('boom'))
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    expect(container.textContent).toContain(en['workflows.failed'])
+    expect(container.textContent).toContain('boom')
+    expect(container.textContent).toContain(en['workflows.retry'])
+  })
+})
+
+describe('RunsView', () => {
+  it('lists runs with progress, filter chips, and a meter', async () => {
+    catalog.fetchRuns.mockResolvedValue([run])
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} />,
+    )
+    const text = container.textContent ?? ''
+    expect(text).toContain('run-1')
+    expect(text).toContain('tech-article')
+    expect(text).toContain(en['run.status.running'])
+    expect(text).toContain('1/3')
+    expect(container.querySelectorAll('.dsh-pipeline-chip')).toHaveLength(5)
+    expect(container.querySelector('.dsh-pipeline-meter > span')).not.toBeNull()
+  })
+
+  it('filters by status', async () => {
+    catalog.fetchRuns.mockResolvedValue([run])
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} />,
+    )
+    const succeeded = [...container.querySelectorAll('.dsh-pipeline-chip')]
+      .find(chip => chip.textContent === en['run.status.succeeded']) as HTMLElement
+    await act(async () => { succeeded.click(); await Promise.resolve() })
+    expect(container.querySelectorAll('.dsh-pipeline-table tbody tr')).toHaveLength(0)
+  })
+
+  it('opens a run detail with its DAG, task table, and parameters', async () => {
+    catalog.fetchRuns.mockResolvedValue([run])
+    catalog.fetchRunDetail.mockResolvedValue({ run, template: templates[0] })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} />,
+    )
+    const open = [...container.querySelectorAll('button')]
+      .find(button => button.textContent === en['runs.open']) as HTMLButtonElement
+    await act(async () => { open.click(); await Promise.resolve() })
+    await act(async () => { await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['runs.graphTitle'])
+    expect(container.querySelectorAll('.dsh-pipeline-dagNode')).toHaveLength(3)
+    expect(container.querySelectorAll('.dsh-pipeline-dagEdge')).toHaveLength(2)
+    expect(text).toContain(en['runs.params'])
+    expect(text).toContain('"topic": "cooling"')
+    expect(text).toContain('notes')
+  })
+
+  it('reports a run that left the catalog', async () => {
+    catalog.fetchRuns.mockResolvedValue([run])
+    const missing = Object.assign(new Error('gone'), { status: 404 })
+    catalog.fetchRunDetail.mockRejectedValue(missing)
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} initialRunId="run-1" />,
+    )
+    await act(async () => { await Promise.resolve() })
+    expect(container.textContent).toContain(en['runs.notFound'])
+  })
+
+  it('shows the empty state on an empty host', async () => {
+    catalog.fetchRuns.mockResolvedValue([])
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} />,
+    )
+    expect(container.textContent).toContain(en['runs.empty'])
+  })
+})
+
+describe('localized copy', () => {
+  it('renders no unfilled placeholder anywhere on the page', async () => {
+    catalog.fetchTemplates.mockResolvedValue(templates)
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run] })
+    catalog.fetchRuns.mockResolvedValue([run])
+    catalog.fetchRunDetail.mockResolvedValue({ run, template: templates[0] })
+
+    const templatesPage = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    expect(templatesPage.textContent).not.toMatch(/\{\w+\}/u)
+
+    await act(async () => {
+      (templatesPage.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    expect(templatesPage.textContent).not.toMatch(/\{\w+\}/u)
+
+    const runsPage = await mount(<RunsView t={t} locale="en" openSession={() => undefined} />)
+    expect(runsPage.textContent).not.toMatch(/\{\w+\}/u)
+    await act(async () => {
+      const open = [...runsPage.querySelectorAll('button')]
+        .find(button => button.textContent === en['runs.open']) as HTMLButtonElement
+      open.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    // Guard the guard: the detail must actually be on screen, or this assertion
+    // would pass against the loading state alone.
+    expect(runsPage.textContent).toContain(en['runs.graphTitle'])
+    expect(runsPage.textContent).not.toMatch(/\{\w+\}/u)
+  })
+})

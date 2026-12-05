@@ -1,33 +1,19 @@
 /**
- * Right-sidebar body: every pipeline run of the Session, newest first, with one
- * row per task. State arrives through the `pipeline` projection, which the host
- * pushes on each record, so no polling reaches the server.
+ * Right-sidebar body: every pipeline run of the Session, newest first, each
+ * drawn as its DAG with per-task state. State arrives through the `pipeline`
+ * projection, which the host pushes on each record, so no polling reaches the
+ * server.
  * @module dsh-pipeline/client/PipelinePanel
  */
 
 import { useEffect, useState } from 'react'
-import type { ComponentType } from 'react'
-import {
-  IconCheckCircleOutlineRegular,
-  IconChevronRightOutlineRegular,
-  IconClockOutlineRegular,
-  IconCloseCircleFillRegular,
-  IconLoadingOutlineRegular,
-  IconStopFillRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { IconProps } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PipelinePanelProps, Translate } from './contract.ts'
+import { DagGraph } from './DagGraph.tsx'
+import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
-import type { TaskStatus, TaskView } from './wire.ts'
+import type { RunView, TaskStatus, TaskView } from './wire.ts'
 import { readPipelineView } from './wire.ts'
-
-const TASK_ICONS: Record<TaskStatus, ComponentType<IconProps>> = {
-  pending: IconClockOutlineRegular,
-  in_progress: IconLoadingOutlineRegular,
-  done: IconCheckCircleOutlineRegular,
-  failed: IconCloseCircleFillRegular,
-  skipped: IconStopFillRegular,
-}
+import { elapsed } from './ui.tsx'
 
 const UNKNOWN_DURATION = '–'
 
@@ -42,9 +28,16 @@ export function PipelinePanel({ useProjection, t }: PipelinePanelProps) {
   const live = runs.some(run => run.status === 'running')
   const now = useNow(live)
   const [toggled, setToggled] = useState<Readonly<Record<string, boolean>>>({})
+  const [selected, setSelected] = useState<Readonly<Record<string, string | undefined>>>({})
 
   if (runs.length === 0) {
-    return <div className="dsh-pipeline-root"><p className="dsh-pipeline-empty">{t('panel.empty')}</p></div>
+    return (
+      <div className="dsh-pipeline-root">
+        <p className="dsh-pipeline-empty">{t('panel.empty')}</p>
+        <p className="dsh-pipeline-emptyHint">{t('panel.emptyHint')}</p>
+        <p className="dsh-pipeline-emptyExample">{t('panel.emptyExample')}</p>
+      </div>
+    )
   }
 
   return (
@@ -67,7 +60,7 @@ export function PipelinePanel({ useProjection, t }: PipelinePanelProps) {
                   setToggled(previous => ({ ...previous, [run.runId]: !expanded }))
                 }}
               >
-                <IconChevronRightOutlineRegular className="dsh-pipeline-chevron" size={14} aria-hidden />
+                <span className="dsh-pipeline-chevron" aria-hidden>{expanded ? '▾' : '▸'}</span>
                 <span className="dsh-pipeline-runTitle">
                   {run.templateId} <span className="dsh-pipeline-duration">{fill(t('run.version'), { version: run.templateVersion })}</span>
                 </span>
@@ -75,15 +68,24 @@ export function PipelinePanel({ useProjection, t }: PipelinePanelProps) {
                   <span className="dsh-pipeline-status" data-status={run.status}>{t(`run.status.${run.status}`)}</span>
                   <span>{fill(t('run.progress'), { done, total: run.tasks.length })}</span>
                   <span className="dsh-pipeline-duration">
-                    {renderDuration(t, run.startedAt, run.endedAt, run.status === 'running', now)}
+                    {elapsed(t, run.startedAt, run.endedAt, run.status === 'running', now)}
                   </span>
                 </span>
               </button>
               {expanded
                 ? (
-                  <ul className="dsh-pipeline-tasks">
-                    {run.tasks.map(task => <TaskRow key={task.id} task={task} t={t} now={now} />)}
-                  </ul>
+                  <>
+                    <DagGraph
+                      tasks={panelGraph(run, t)}
+                      t={t}
+                      exportName={run.runId}
+                      selected={selected[run.runId]}
+                      onSelect={id => { setSelected(previous => ({ ...previous, [run.runId]: id })) }}
+                    />
+                    <ul className="dsh-pipeline-tasks">
+                      {run.tasks.map(task => <TaskRow key={task.id} task={task} t={t} now={now} />)}
+                    </ul>
+                  </>
                 )
                 : null}
             </li>
@@ -94,16 +96,38 @@ export function PipelinePanel({ useProjection, t }: PipelinePanelProps) {
   )
 }
 
+/**
+ * Turn one projected run into graph nodes.
+ * @param run - the projected run.
+ * @param t - translator.
+ * @returns nodes with their edges and a subtitle naming the provider.
+ */
+export function panelGraph(run: RunView, t: Translate): DagGraphTask[] {
+  return run.tasks.map(task => {
+    // The state line already names the status, so the second line only adds the
+    // provider when the task overrode the run default.
+    const subtitle = task.agent ?? (task.error === undefined ? undefined : t('task.status.failed'))
+    return {
+      id: task.id,
+      title: task.id,
+      status: task.status,
+      dependsOn: task.dependsOn,
+      ...subtitle === undefined ? {} : { subtitle },
+      detail: task.error ?? task.output,
+      instruction: task.title,
+    }
+  })
+}
+
 function TaskRow({ task, t, now }: { task: TaskView; t: Translate; now: number }) {
-  const Icon = TASK_ICONS[task.status]
   const duration = task.startedAt === undefined
     ? UNKNOWN_DURATION
-    : renderDuration(t, task.startedAt, task.endedAt, task.status === 'in_progress', now)
+    : elapsed(t, task.startedAt, task.endedAt, task.status === 'in_progress', now)
   const label = task.title ?? task.id
   return (
     <li className="dsh-pipeline-task" data-status={task.status}>
       <span className="dsh-pipeline-taskIcon" role="img" aria-label={t(`task.status.${task.status}`)}>
-        <Icon size={14} aria-hidden />
+        {glyphOf(task.status)}
       </span>
       <span className="dsh-pipeline-taskTitle" title={label}>{label}</span>
       <span className="dsh-pipeline-duration">{duration}</span>
@@ -118,6 +142,20 @@ function TaskRow({ task, t, now }: { task: TaskView; t: Translate; now: number }
   )
 }
 
+/**
+ * @param status - task state.
+ * @returns a glyph that reads without colour.
+ */
+function glyphOf(status: TaskStatus): string {
+  switch (status) {
+    case 'pending': return '○'
+    case 'in_progress': return '◐'
+    case 'done': return '●'
+    case 'failed': return '✕'
+    case 'skipped': return '⤼'
+  }
+}
+
 /** Re-render every second only while a run is in flight. */
 function useNow(live: boolean): number {
   const [now, setNow] = useState(() => Date.now())
@@ -128,13 +166,4 @@ function useNow(live: boolean): number {
     return () => { clearInterval(timer) }
   }, [live])
   return now
-}
-
-function renderDuration(t: Translate, startedAt: number, endedAt: number | undefined, live: boolean, now: number): string {
-  const stop = endedAt ?? (live ? now : undefined)
-  if (stop === undefined) return UNKNOWN_DURATION
-  const seconds = Math.max(0, Math.round((stop - startedAt) / 1000))
-  return seconds < 60
-    ? fill(t('duration.seconds'), { s: seconds })
-    : fill(t('duration.minutes'), { m: Math.floor(seconds / 60), s: seconds % 60 })
 }

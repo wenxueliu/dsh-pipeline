@@ -46,7 +46,7 @@ describe('pipeline projection fold', () => {
 })
 
 describe('pipeline projection definition', () => {
-  it('bumps the cached state version for titles', () => {
-    expect(createProjection().stateVersion).toBe(2)
+  it('bumps the cached state version for the graph fields', () => {
+    expect(createProjection().stateVersion).toBe(3)
   })
 })

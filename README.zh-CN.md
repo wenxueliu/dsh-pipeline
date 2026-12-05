@@ -28,6 +28,76 @@ pnpm dsh plugin --profile <profile> add ../dsh-pipeline
 
 bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pipeline-tools`（两个面向模型的工具）。需要已发布的 `dsh >= 0.2.2-rc.3 < 0.3.0`。
 
+## 怎么用
+
+**界面是只读的。** 没有建模板的表单，也没有启动按钮——创建模板、启动/轮询/中止 run 都通过对话让智能体去做，它自己调用下面两个工具。浏览器端是**查看目录**：流水线页面（模板与实例，都以 DAG 展示）+ 会话内的侧栏面板与头部入口。详见 [Web UI](#web-ui)。
+
+### 30 秒上手
+
+在对话里贴这一句就行（已在本机实测跑通，约 5 秒完成）：
+
+> 建一条流水线“demo”：第一步用一句话说明跑通了；第二步把这句话改写一下再输出，依赖第一步。建完马上跑。
+
+智能体会依次做四件事：
+
+1. `pipeline_template`（`create`）→ 得到模板 id，例如 `tpl-3e3fb3566297`
+2. `pipeline_run`（`start`）→ 立即返回 `run_id`，任务在后台跑
+3. `pipeline_run`（`get`）→ 轮询到 `succeeded` / `failed`
+4. 把每个任务的 `output` 读给你听
+
+同时界面上会出现三处变化：**会话头部右上角出现 `2/2` 这样的进度入口**；右侧栏的“流水线”标签页里，这次 run 以 **DAG** 展示，每个节点带状态，下面还有每个任务的耗时和折叠起来的输出；流水线页面的“实例”里也能看到这次 run，旁边的“模板”里是它的模板。
+
+### 保存与复用
+
+模板不是存在会话里的，是存在**宿主级**的 storage domain 中：
+
+```
+~/.dsh/storages/dsh_pipeline_templates.json
+```
+
+所以：
+
+- **模板跨会话、跨项目复用**：在 A 会话建的流水线，到 B 会话里说“跑 demo 流水线”就能直接跑，不需要重建。
+- **run 不跨会话**：一次 run 归属于启动它的那个会话，只能在那个会话的会话头部/右栏看到，`listRuns` 也看不到别的会话的 run。想让另一个会话也跑一次，就在那个会话里再 `start` 一次。
+- 查看有哪些模板：对话里让智能体“列出流水线模板”，它调 `pipeline_template`（`action: "list"`）。
+- 改需求时**不要新建模板**：带上原 `template_id` 再 `create` 一次，会追加新版本，旧版本保留，run 还能指定 `template_version` 复跑旧版。
+
+### 一个真实例子
+
+建一条三步的文章流水线（一次就够，之后长期复用）：
+
+> 建一条流水线 “tech-article”：先调研「液冷数据中心的现状」，再据此写一篇 800 字文章，最后做一次事实核查。三步依次依赖。
+
+智能体调 `pipeline_template`，`tasks` 是：
+
+```json
+[
+  { "id": "research", "do": "调研液冷数据中心的现状，输出要点列表", "output": "调研要点" },
+  { "id": "draft", "do": "根据调研要点写一篇 800 字文章", "depends_on": ["research"], "output": "文章草稿" },
+  { "id": "factcheck", "do": "核查文章中的事实错误", "depends_on": ["draft"], "output": "问题清单" }
+]
+```
+
+以后每次要出新文章，只跑不建，并把这次的输入作为参数传进去：
+
+> 跑 tech-article 流水线，参数 topic 设为「液冷数据中心」。
+
+### 查看进度的三种方式
+
+| 方式 | 怎么做 | 看到什么 |
+|---|---|---|
+| 对话里问 | “流水线跑到哪了？” | 智能体读 `pipeline_run` 的 `get`，告诉你每个任务的状态和输出 |
+| 会话头部 | 右上角 `2/3` 入口，点一下 | 直接跳到右侧栏面板 |
+| 右侧栏面板 | “流水线”标签页，按最新优先 | 每个 run：`模板 vN`、状态、`done/total`、耗时；每个任务：状态图标、标题、耗时、错误文本、折叠的输出 |
+
+想中途停下，说「中止这个 run」；智能体调 `pipeline_run`（`action: "abort"`），剩余任务记为 skipped。
+
+### 几个要点
+
+- 每个任务都在**独立的新会话**里跑，所以任务的 `do` 要写成完整、自包含的指令——子会话看不到你与主智能体的对话历史，只能看到任务 prompt 里的 `do`、`params` 和上游任务的输出。
+- 任务之间靠 `depends_on` 串起来；依赖失败时，它的所有下游会被自动跳过，整个 run 记为 `failed`。
+- provider 相关的报错（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`）都是**启动前**报的，见下一节。
+
 ## 配置
 
 | 字段 | 默认值 | 含义 |
@@ -54,28 +124,152 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 
 ## 状态
 
-模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`）中，因此能跨 Session 存活，并由宿主上的每个 Session 共享。
+模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`）中，落盘为 `$DSH_HOME/storages/dsh_pipeline_templates.json`，因此能跨 Session 存活，并由宿主上的每个 Session 共享。删除这个文件等于清空所有模板。
 
 run 会以 `plugin:dsh-pipeline/run`、`/task` 和 `/status` 记录追加到所属 Session 的日志，并由 `pipeline` Session projection 重建。一个 run 属于启动它的 Session；`listRuns` 永远看不到其他 Session 的 run。projection 每个 Session 保留最新的 50 个 run。
 
 ## Web UI
 
-包同时附带浏览器端（`exports["./client"]`，通过 `dsh.client` 声明），因此 `dsh web` 无需改动 harness 或 profile 的 patch 即可加载：
+包同时附带浏览器端（`exports["./client"]`，通过 `dsh.client` 声明），因此 `dsh web` 无需改动 harness 或 profile 的 patch 即可加载。界面分两处：跨会话的**流水线页面**，与单个会话的**侧栏面板 / 头部入口**。
 
-- **头部入口**（`conversation.session.header.utilities`）显示最新 run 的 `done/total`，点击后打开面板。Session 还没有 run 时不渲染任何内容。
-- **右侧栏标签页**（"Pipelines"，`sidebarRightTabs` 的 `pipeline` 类型）按最新优先列出 run。每个 run 头部显示 `templateId vN`、状态、`done/total` 和耗时；每个任务行显示状态图标、任务标题、时长、错误文本，以及折叠在 disclosure 后面的输出。run 运行期间耗时每秒刷新。该标签也会出现在侧栏指南中。
-- 任务标题取自任务 `do` 的第一行（上限 120 个 code unit），随初始 `pending` 记录一起写入。早于该字段产生的 run 会回退到任务 id。
+### 流水线页面
 
-数据通过既有的 `pipeline` Session projection 流动；浏览器 bundle 注册进 slot 并读取 `useProjection('pipeline')`，因此不会有轮询打到服务器。UI 文案由 locale 管理（`dsh-pipeline` 命名空间，含 `zh` 与 `en`）。
+它是一级主面板（侧栏图标，order 20，与宿主自带的全局面板并列），只读，分两个标签页：
+
+**模板** —— 每个模板一张卡片：名称、id、描述、当前版本、节点数、版本数，以及一小条节点预览。点卡片进入模板详情：
+
+- **版本选择器**，任何曾经提交过的版本都能查看；
+- 该版本以 **DAG** 展示；
+- 任务表：id、依赖、预期产物，以及每个任务的 provider 或 model；
+- 该模板的每一次运行：状态、进度、开始时间、耗时，并可跳到所属会话。
+
+**实例** —— 本宿主上的所有 run，最新优先：run id、会话、模板与版本、状态、`done/total` 与进度条、开始时间、耗时，以及两个操作（打开该 run、打开所属会话）。顶部状态筛选可过滤表格。
+
+点开某个 run：
+
+- 状态、进度、耗时、会话 id；
+- **run 的 DAG**，每个节点按其实时状态着色并带符号；
+- 任务表：每个任务的依赖、错误，以及折叠起来的输出；
+- 该 run 的 `params`（JSON）。
+
+### DAG
+
+模板版本与 run 都画成分层依赖图：
+
+- **分层布局** —— 根节点在第一层，每条边都指向更靠后的层，因此图从左到右（或从上到下）读，同一层内不交叉；扇出与汇合都能画。
+- **状态不只靠颜色** —— 每个节点都带符号（`○` 等待、`◐` 执行中、`●` 完成、`✕` 失败、`⤼` 跳过）和本地化文案。指向“执行中”节点的边用流动虚线，表示数据正在流动。
+- **工具栏** —— 横向/纵向布局切换、放大缩小（35%–180%）、重置、全屏、导出 PNG。
+- **节点详情** —— 点击节点打开侧栏，显示 id、状态、依赖、指令、输出或错误；在 run 详情里，点节点会同步高亮任务表中的对应行。
+
+布局是纯函数（`src/dag.ts`），宿主程序与 bundle 共用，因此不需要 DOM 就能单测。
+
+### 会话内的两处
+
+- **头部入口**（`conversation.session.header.utilities`）显示最新 run 的 `done/total`，点击打开面板；旁边的第二个按钮跳转到流水线页面。Session 还没有 run 时不渲染任何内容。
+- **右侧栏标签页**（"Pipelines"，`sidebarRightTabs` 的 `pipeline` 类型）按最新优先列出本会话的 run。每个 run 展开后是它的 **DAG**，加上一行一个任务：状态符号、标题、耗时、错误，以及折叠的输出。run 运行期间耗时每秒刷新。
+
+会话内的数据通过既有的 `pipeline` Session projection 流动，不会有轮询打到服务器；流水线页面则通过 HTTP 读取宿主目录。
+
+### 宿主路由
+
+整个只读目录挂在一个前缀下，随插件生命周期注册在 Web 载体上：
+
+| 路由 | 内容 |
+|---|---|
+| `GET /api/dsh-pipeline/templates` | 所有模板及其全部版本 |
+| `GET /api/dsh-pipeline/templates/{id}` | 该模板与它的 run |
+| `GET /api/dsh-pipeline/runs[?limit=N]` | run 目录，最新优先 |
+| `GET /api/dsh-pipeline/runs/{id}` | 该 run，以及（若仍在）它的模板 |
+
+请求与其他 `/api` 路由一样需要认证，且没有任何写路由。创建模板、启动/轮询/中止 run 仍然只在智能体工具上，因为工具带着 run 所属的调用方 Agent —— 浏览器界面无法在别人的会话里启动任务。
+
+任务标题取自任务 `do` 的第一行（上限 120 个 code unit），依赖边取自 `depends_on`，都在第一个任务开跑前写下，所以 run 一开始就能画出完整图。早于依赖边字段产生的旧记录会显示为无边的孤立节点。
+
+UI 文案由 locale 管理（`dsh-pipeline` 命名空间，含 `zh` 与 `en`）。
 
 客户端源码位于 `src/client/`（React + TSX）。宿主程序排除该目录；`tsconfig.client.json` 带着 DOM 与 JSX 对它做类型检查，`scripts/build-client.mjs` 用 esbuild 将其打包为单个 `lib/client.js`，再由 web 宿主从插件名下的 `/plugins/` 资源路径提供。`pnpm build` 同时运行 `tsc` 和该脚本；`pnpm typecheck` 检查全部三个 program。
 
+## 与 harness_framework 的能力对照
+
+dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，没有移植可靠性层和协作层**。当前实现范围：
+
+| 能力 | harness_framework | dsh-pipeline |
+|---|---|---|
+| 模板 / 不可变版本 | ✅ | ✅ 追加版本，旧版保留 |
+| DAG 依赖调度 | ✅ Aggregator 轮询 | ✅ 内存 DAG，事件驱动 |
+| 有界并发 | ✅ | ✅ `maxConcurrentTasks` |
+| 任务级执行单元 | ✅ ACP 进程 | ✅ 子会话（spawn / ACP provider） |
+| 模板跨会话持久化 | ✅ | ✅ storage domain |
+| **模板列表 + 每个模板的 DAG** | ✅ agent_dashboard | ✅ 流水线页面 → 模板，版本选择器 + DAG |
+| **实例列表 + 每个实例的 DAG** | ✅ agent_dashboard | ✅ 流水线页面 → 实例，带实时状态的 DAG |
+| **run 跨会话可见** | ✅ WebAPI + 看板 | ✅ 宿主目录（`dsh_pipeline_runs`）+ 单个只读 `/api/dsh-pipeline` 前缀 |
+| **界面里看任务输出** | ✅ task drawer + 会话时间线 | ✅ run 详情与侧栏面板里的输出折叠块 |
+| **在浏览器里创建 / 启动 / 中止** | ✅ control API + 对话框 | ❌ 只在智能体工具上，这是有意为之 |
+| **模板版本之间的 diff** | ✅ | ❌ 所有版本都能看，但不做 diff |
+| **任务级详情页（attempt / 事件 / 产物）** | ✅ | ❌ 每个 run 只有一张 DAG + 一张表 |
+| 重试 / Attempt | ✅ Watchdog | ❌ 失败即终止，无重试 |
+| 失败分类信封 | ✅ 六类 taxonomy | ❌ 只存一条 error 字符串 |
+| 恢复策略（PRIMARY/NARROWED/DEGRADED/HUMAN） | ✅ | ❌ |
+| 预算与熔断 | ✅ tokens/cost/tool calls/wall clock | ❌ 只有单任务超时 |
+| 检查点 / 断点续跑 | ✅ 版本化 checkpoint | ❌ 进程重启即 `interrupted`，永不恢复 |
+| 暂停 / 恢复 | ✅ control API | ❌ 只有 abort |
+| Evaluator / 评审循环 | ✅ | ❌ |
+| 完成契约 / 产物校验 | ✅ required_artifacts/gates | ❌ `output` 仅是提示，不校验 |
+| 幂等 / 补偿任务 | ✅ side-effects ledger | ❌ |
+| ChangeSet / 增量失效 | ✅ | ❌ |
+| 动态任务提案 | ✅ proposal protocol | ❌ |
+| Workspace 隔离 | ✅ worktree / controlled copy | ❌ 用调用方 cwd |
+| fan-in / 汇聚模式 | ⚠️ 有限 | ❌ |
+
+一句话：**当前是可用的 DAG 执行器，不是完整的编排控制平面。** 缺的主要是可靠性（重试 / 恢复 / 预算）与协作（评审 / 提案 / 变更）两层。若要补齐，建议按「重试 → 检查点恢复 → 失败分类 → 预算」的顺序做，因为前三者的状态模型会决定后面所有能力。
+
+## 宿主目录
+
+流水线页面不读会话日志，而是读一份**派生的宿主目录**：调度器写入、通过 HTTP 提供，因此无需打开任何会话就能列出各处启动的工作。
+
+两个存储都在 `$DSH_HOME/storages/`：
+
+```
+~/.dsh/storages/dsh_pipeline_templates.json # 模板与版本
+~/.dsh/storages/dsh_pipeline_runs.json      # 跨会话 run 目录，保留最新 400 条
+```
+
+**目录是派生物，不是事实来源**：run 的完整细节仍在所属会话日志里，目录只保存身份、状态、记录下来的图（每个任务的 `depends_on`、provider），以及每个任务的输出或错误（每个任务截断到 8000 字符）。因此：
+
+- 删掉 `dsh_pipeline_runs.json` 只会丢目录，不会丢任何 run 的真实记录；
+- 启动时，上个进程留下的 `running` 行会被标记为 `aborted`，未完成任务标为 `skipped`，因为本进程里没有调度器能接手；
+- 目录只保留最新 400 条 run，写入时淘汰更早的；
+- 任务文本在写入时截断，单个失控输出不会把目录撑爆。
+
+### 目录写入的三条实现约束
+
+都是实测发现的，改这块代码时请保留：
+
+1. **进程内 Map 才是写入权威。** 每次改动前从存储重读会丢更新：`put` 是异步的，一串 `in_progress → done` 转换会从同一份陈旧快照出发，后写覆盖先写。现在先在 Map 里折叠，再按 run id 排队持久化，并在队列内部读取该 id 的**当前**值，而不是调用时刻的快照。
+2. **只占一个路径前缀、一个路由。** Web 载体按最长前缀分发，而 Connection 传输自己在 `/api` 挂了处理器；再注册一个插件前缀（或两个重叠前缀）会与分发顺序打架——实测集合路由把详情路由挡住，`/runs/{id}` 返回 404。因此插件只声明**一个**前缀 `/api/dsh-pipeline`，其下的所有形状由它自己分发。
+3. **`Connection` 的 Fetch 路由路径必须带 `/api` 前缀**，且精确路由按完整 pathname 匹配。路径里带 id 时，`webServer` 的前缀路由才是合适的工具；列表路由也统一挪到同一个前缀上，而不是拆到两个注册表里。
+
 ## 已知限制
 
-- 没有重试、审批、输出校验、失败回滚、暂停/恢复，也没有 fan-in 模式。失败的任务会跳过其传递依赖；这就是全部失败策略。
-- 任务作为调用方 agent 根节点的子会话执行，使用 `delivery: 'caller'`：不会有完成通知到达模型，因此进度只能轮询。
-- 进程停止时仍处于 `running` 的 run，从工具侧读回来会是 `interrupted`。它永远不会恢复；`abort` 会通过把剩余任务记为 skipped、把 run 记为 `aborted` 来关闭它。Web 面板读取的 projection 不携带存活信息，因此这类 run 在 `abort` 记录终态之前会一直显示为 running。
-- 面板是只读的：没有 abort 控件，也没有进入任务子 Session 的链接，并且显示每个任务的最终 `output`，而不是子 Session 的实时流。
-- `plugin:` 记录在 Session 格式迁移之间是尽力而为的；run 历史不是持久审计日志。
-- 外部 provider（`acp`、`codex`、`claude-code`）在此处只接受纯文本进出。唯一透传的能力选项是任务的 `model`（经 `agentOptions`），且只发给声明支持该能力的 provider；`outputSchema`、presets 及其余 agent options 不会传递。
-- 插件位于 `packages/` 之外，因此 harness 的覆盖率、快照与文档门禁不覆盖它。
+- 没有重试、审批、输出校验、失败回滚、暂停/恢复，也没有 fan-in 模式。某个任务失败只会跳过它的下游传递闭包，这就是全部失败策略。与 harness_framework 的完整差距见上面的能力对照。
+- 任务作为调用方根 Agent 的子会话执行，`delivery: 'caller'`：没有任何完成通知到达模型，进度只能轮询。
+- 进程停止时仍在 `running` 的 run，从工具读回来是 `interrupted`，且永远不会续跑；`abort` 通过把剩余任务记为 skipped、run 记为 `aborted` 来收尾。侧栏面板读的是 projection，本身不含存活信息，因此在 `abort` 写下终态之前它仍显示为运行中。
+- 两处浏览器界面都是**只读**的：能看 run 与任务输出，但没有中止按钮，也没有进入任务子会话的链接。
+- DAG 是渲染，不是编辑器：节点不能拖动，布局只由 `depends_on` 算出。页面上选中的模板版本是客户端状态，刷新会回到当前版本。
+- 流水线页面上显示的任务输出是目录里截断过的那份（8000 字符），完整文本在会话日志里。
+- `plugin:` 记录在会话格式迁移中是尽力保留的；run 历史不是可依赖的审计日志。
+- 外部 provider（`acp`、`codex`、`claude-code`）这里只收发纯文本。唯一透传的能力选项是任务的 `model`（通过 `agentOptions`），且只给声明了支持的 provider；`outputSchema`、preset 以及其他 agent 选项都没有传。
+- 插件位于 `packages/` 之外，因此不受 harness 的覆盖率、快照和文档门禁约束。
+
+## 开发
+
+```sh
+pnpm install
+pnpm build       # tsc（宿主）+ esbuild（浏览器 bundle）
+pnpm typecheck   # 宿主、客户端、测试三个 program
+pnpm test        # vitest：调度器、目录、路由、DAG 布局、wire 解析，以及渲染出的页面
+```
+
+测试会在 jsdom 里挂载页面并断言 DOM，因此改坏图或文案是测试失败，而不是只有截图才看得出来。`tests/render.spec.tsx` 与 `tests/pages.spec.tsx` 会打桩 UI primitives 包（它引用了 Node 加载不了的 CSS module 与 peer 包），断言结构与本地化文案。
+
+> ⚠️ **更新宿主侧代码后需要重启 `dsh web`**：进程缓存了插件的 `package.json` exports 解析结果和已加载的宿主模块，而插件是通过 `node_modules` 安装的，HMR 不会重读。浏览器 bundle 会在下次打开页面时重新加载，宿主路由不会。在 profile 里把插件关掉再打开也能重新注册服务，无需整体重启。

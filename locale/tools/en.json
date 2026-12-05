@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pipeline tools",
+    "description": "The two tools the agent uses to drive pipelines: pipeline_template creates and versions task graphs, pipeline_run starts a run, polls its status, lists runs, and aborts one."
+  }
+}

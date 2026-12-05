@@ -34,6 +34,10 @@ export const taskRecordSchema = z.object({
   status: taskStatusSchema,
   /** Short display name, written with the initial `pending` row. */
   title: z.string().min(1).max(120).optional(),
+  /** Task ids this task waits for, written with the initial `pending` row. */
+  dependsOn: z.array(z.string().min(1)).max(63).optional(),
+  /** Subagent provider this task runs on, written once at activation. */
+  agent: z.string().min(1).max(80).optional(),
   childSessionId: z.string().min(1).optional(),
   output: z.string().optional(),
   error: z.string().optional(),
@@ -70,6 +74,8 @@ declare module '@deepseek-ai/dsh-session/types' {
       taskId: string
       status: TaskStatus
       title?: string
+      dependsOn?: string[]
+      agent?: string
       childSessionId?: string
       output?: string
       error?: string

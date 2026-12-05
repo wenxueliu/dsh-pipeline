@@ -23,6 +23,13 @@ export type PipelinePanelProps = SessionProps & { t: Translate }
 /** Props of the Session-header entry. */
 export type PipelineButtonProps = SessionProps & { t: Translate; openPanel: () => void }
 
+/** Props of the global Pipelines page: root-scoped, so no Session binding. */
+export interface WorkflowsPageProps {
+  t: Translate
+  /** Ask the client's workspace navigation to show one Session. */
+  openSession: (sessionId: string) => void
+}
+
 /** The subset of the browser plugin context this bundle registers through. */
 export interface ClientContext {
   effect: (body: () => () => void, label: string) => void
@@ -36,4 +43,12 @@ export interface ClientContext {
   }
   sidebarRightTabs: { register: (definition: unknown) => () => void }
   sidebarRight: { openTab: (kind: string) => void }
+  /**
+   * Optional service lookup. Neither `uiWorkspace` nor `layout` is required, so
+   * the bundle still loads in a profile without them; each is resolved when the
+   * navigation or panel switch actually runs.
+   */
+  get: (name: string) =>
+    | { openSession?: (target: { sessionId: string }) => void; selectPanel?: (id: string) => void }
+    | undefined
 }

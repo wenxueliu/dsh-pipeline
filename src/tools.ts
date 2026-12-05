@@ -74,10 +74,11 @@ export function apply(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'pipeline_template',
     description: [
-      'Create, list, or read durable DAG pipeline templates.',
-      'A template is a named task graph; each task runs in its own Session and may depend on earlier tasks.',
-      'create without template_id starts a new template. create with template_id appends a new version and leaves earlier versions intact.',
-      'Templates persist across sessions; prefer appending a version over creating a duplicate template when revising a pipeline.',
+      'Create, list, or read durable DAG pipeline templates. Use this when the user asks for a multi-step workflow that should run as separate agents, or asks to see or revise a saved one.',
+      'A template is a named task graph; each task runs in its own new Session and may depend on earlier tasks. A task\'s `do` must be self-contained: its child Session sees only `do`, the run `params`, and its upstream tasks\' outputs, never this conversation.',
+      'create without template_id starts a new template. create with template_id appends a new version and leaves earlier versions intact. Templates persist across sessions; prefer appending a version over creating a duplicate template when revising a pipeline.',
+      'Example create: { "action": "create", "name": "tech-article", "tasks": [ { "id": "research", "do": "Research the topic and list findings", "output": "notes" }, { "id": "draft", "do": "Write 800 words from the notes", "depends_on": ["research"], "output": "draft" } ] }.',
+      'List before creating when the user may already have a suitable template.',
     ].join(' '),
     parameters: {
       action: { type: 'string', required: true, enum: ['create', 'list', 'get'], description: 'Operation to perform.' },
@@ -116,10 +117,11 @@ export function apply(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'pipeline_run',
     description: [
-      'Start, inspect, list, or abort pipeline runs.',
+      'Start, inspect, list, or abort pipeline runs of a template created by pipeline_template.',
       'start returns immediately with the run id; the tasks keep executing in the background.',
-      'Poll with action "get" until status is succeeded, failed, aborted, or interrupted, then read each task output from the same result.',
-      'A run belongs to this session. "interrupted" means the process restarted before it finished: abort it, then start a new run.',
+      'Poll with action "get" until status is succeeded, failed, aborted, or interrupted, then read each task output from the same result. There is no completion notification, so report progress to the user between polls instead of waiting silently.',
+      'Example: pipeline_run { "action": "start", "template_id": "tech-article", "params": { "topic": "cooling" } }, then pipeline_run { "action": "get", "run_id": "<run id>" } until it settles.',
+      'A run belongs to this session; other sessions cannot see it. "interrupted" means the process restarted before it finished: abort it, then start a new run.',
     ].join(' '),
     parameters: {
       action: { type: 'string', required: true, enum: ['start', 'get', 'list', 'abort'], description: 'Operation to perform.' },

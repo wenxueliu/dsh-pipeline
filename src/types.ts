@@ -54,6 +54,10 @@ export type TaskView = {
   status: TaskStatus
   /** Short display name derived from the task instruction. */
   title?: string | undefined
+  /** Task ids this task waits for; absent in runs recorded before edges were written. */
+  depends_on?: string[] | undefined
+  /** Subagent provider this task ran on, when the template overrode the run default. */
+  agent?: string | undefined
   /** Child session that executed the task, once its activation published. */
   childSessionId?: string | undefined
   output?: string | undefined

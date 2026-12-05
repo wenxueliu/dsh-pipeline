@@ -15,6 +15,10 @@ export type TaskOutcome = { readonly output: string } | { readonly error: string
 export type TaskTransition = {
   taskId: string
   status: TaskStatus
+  /** Dependency edges, sent with the first transition so the catalog can draw a DAG. */
+  dependsOn?: string[]
+  /** Subagent provider the task runs on, sent with its activation. */
+  agent?: string
   childSessionId?: string
   output?: string
   error?: string
@@ -33,7 +37,7 @@ export type DagRunOptions = {
     task: TaskDefinition,
     prompt: string,
     signal: AbortSignal,
-    started: (childSessionId: string) => void,
+    started: (childSessionId: string, provider: string) => void,
   ) => Promise<TaskOutcome>
   onChange: (transition: TaskTransition) => void
   /** Called once with a terminal status after every task settled. */
@@ -118,14 +122,19 @@ export class DagRun {
       upstream.set(dependency, this.stateOf(dependency)?.output ?? '')
     }
     const prompt = renderTaskPrompt(state.task, this.options.params, upstream)
-    this.transition(state, 'in_progress')
+    // The activation's first transition also publishes the task's dependency
+    // edge, so a run recorded from the moment it starts draws the whole graph.
+    this.transition(state, 'in_progress', undefined, undefined, undefined, [...(state.task.depends_on ?? [])],
+      state.task.agent)
     let outcome: TaskOutcome
     try {
       outcome = await this.options.execute(
         state.task,
         prompt,
         this.controller.signal,
-        childSessionId => this.transition(state, 'in_progress', undefined, undefined, childSessionId),
+        (childSessionId, provider) => {
+          this.transition(state, 'in_progress', undefined, undefined, childSessionId, undefined, provider)
+        },
       )
     } catch (error: unknown) {
       outcome = { error: error instanceof Error ? error.message : String(error) }
@@ -163,12 +172,16 @@ export class DagRun {
     output?: string,
     error?: string,
     childSessionId?: string,
+    dependsOn?: string[],
+    agent?: string,
   ): void {
-    if (state.status === status && childSessionId === undefined) return
+    if (state.status === status && childSessionId === undefined && dependsOn === undefined) return
     state.status = status
     this.options.onChange({
       taskId: state.task.id,
       status,
+      ...dependsOn === undefined ? {} : { dependsOn },
+      ...agent === undefined ? {} : { agent },
       ...output === undefined ? {} : { output },
       ...error === undefined ? {} : { error },
       ...childSessionId === undefined ? {} : { childSessionId },

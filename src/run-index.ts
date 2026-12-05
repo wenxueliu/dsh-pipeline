@@ -1,0 +1,129 @@
+/**
+ * Host-level run index: a derived catalog of runs across every Session, so the
+ * global Pipelines panel can list them without reading Session logs. The Session
+ * log stays the source of truth for one run's detail; this table is a bounded,
+ * rebuildable catalog keyed by run id.
+ *
+ * The row carries the whole recorded graph — each task's dependencies, provider,
+ * output and error — because the panel draws the run as a DAG rather than a flat
+ * list. Outputs are bounded on write so one runaway task cannot grow the catalog
+ * without limit.
+ * @module dsh-pipeline/run-index
+ */
+
+import { z } from 'zod'
+import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+
+/** Run states as the index records them; `interrupted` is computed at read time. */
+export const INDEXED_RUN_STATUSES = ['running', 'succeeded', 'failed', 'aborted'] as const
+/** Task states as the index records them. */
+export const INDEXED_TASK_STATUSES = ['pending', 'in_progress', 'done', 'failed', 'skipped'] as const
+
+/** Output and error text kept per task in the catalog; the full text stays in the Session log. */
+export const INDEXED_TEXT_LIMIT = 8_000
+
+/** One task as the catalog carries it: identity, state, edges, and bounded text. */
+export const indexedTaskSchema = z.object({
+  id: z.string().min(1),
+  status: z.enum(INDEXED_TASK_STATUSES),
+  title: z.string().max(120).optional(),
+  /** Task ids that must finish before this task starts; absent in rows written before v2. */
+  depends_on: z.array(z.string().min(1)).optional(),
+  /** Subagent provider this task ran on, when the template overrode the run default. */
+  agent: z.string().max(80).optional(),
+  output: z.string().optional(),
+  error: z.string().optional(),
+}).strict()
+
+/** One run as the catalog carries it. */
+export const runIndexSchema = z.object({
+  runId: z.string().min(1),
+  sessionId: z.string().min(1),
+  templateId: z.string().min(1),
+  templateName: z.string().min(1),
+  templateVersion: z.number().int().positive(),
+  status: z.enum(INDEXED_RUN_STATUSES),
+  startedAt: z.number(),
+  endedAt: z.number().optional(),
+  /** Run-level parameters supplied at start; absent in rows written before v2. */
+  params: z.json().optional(),
+  tasks: z.array(indexedTaskSchema),
+}).strict()
+
+/** Stored run-index row. */
+export type RunIndexRecord = z.infer<typeof runIndexSchema>
+/** One task inside an indexed run. */
+export type IndexedTask = z.infer<typeof indexedTaskSchema>
+
+/** The run catalog domain; separate from templates so neither needs a migration. */
+export const runsDomain = defineDomain({
+  name: 'dsh_pipeline_runs',
+  version: 2,
+  // v1 rows lack the graph fields; the schema above declares them optional.
+  compatibleVersions: [1],
+  tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
+})
+
+/** Newest runs retained in the catalog; older rows are pruned on write. */
+export const MAX_INDEXED_RUNS = 400
+
+/** One task state change, as the scheduler reports it. */
+export interface IndexTaskChange {
+  readonly taskId: string
+  readonly status: IndexedTask['status']
+  readonly error?: string | undefined
+  readonly output?: string | undefined
+}
+
+/**
+ * Clamp free text kept in the catalog. The Session log keeps the whole value;
+ * the catalog only needs enough for the detail view and an error excerpt.
+ * @param text - candidate text.
+ * @returns the text, truncated with a marker when it exceeds the limit.
+ */
+export function clampIndexedText(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined
+  if (text.length <= INDEXED_TEXT_LIMIT) return text
+  return `${text.slice(0, INDEXED_TEXT_LIMIT)}\n… [truncated]`
+}
+
+/**
+ * Fold one task transition into a catalog row. Pure: the caller owns ordering,
+ * so a burst of transitions cannot resurrect an older task list.
+ * @param record - the row before the transition.
+ * @param change - the task state that just changed.
+ * @returns the next row; the same list contents are rebuilt, never mutated.
+ */
+export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange): RunIndexRecord {
+  const output = clampIndexedText(change.output)
+  return {
+    ...record,
+    tasks: record.tasks.map(task => task.id !== change.taskId
+      ? task
+      : {
+        ...task,
+        status: change.status,
+        ...output === undefined ? {} : { output },
+        ...change.error === undefined ? {} : { error: change.error },
+      }),
+  }
+}
+
+/**
+ * Seed a row from storage, closing one a previous process left `running`: no
+ * scheduler in this process can revive it, and the detail stays in the Session log.
+ * @param record - the stored row.
+ * @param now - current epoch milliseconds, used when the row has no end.
+ * @returns the repaired row, or the input reference when it needs no repair.
+ */
+export function repairLoadedRun(record: RunIndexRecord, now: number): RunIndexRecord {
+  if (record.status !== 'running') return record
+  return {
+    ...record,
+    status: 'aborted',
+    endedAt: record.endedAt ?? now,
+    tasks: record.tasks.map(task => task.status === 'done' || task.status === 'failed' || task.status === 'skipped'
+      ? task
+      : { ...task, status: 'skipped', error: 'process stopped before the run finished' }),
+  }
+}

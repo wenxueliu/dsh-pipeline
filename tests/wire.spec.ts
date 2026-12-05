@@ -1,0 +1,143 @@
+import { describe, expect, it } from 'vitest'
+import {
+  readIndexedRun,
+  readPipelineView,
+  readRunCatalog,
+  readRunDetail,
+  readTemplate,
+  readTemplateCatalog,
+  readTemplateDetail,
+} from '../src/client/wire.ts'
+
+const template = {
+  id: 'tpl-1',
+  name: 'tech-article',
+  description: 'research, draft, review',
+  currentVersion: 2,
+  versions: [
+    { version: 1, tasks: [{ id: 'research', do: 'Research', depends_on: [], output: 'notes' }], createdAt: 1_796_000_000_000 },
+    {
+      version: 2,
+      tasks: [
+        { id: 'research', do: 'Research', output: 'notes' },
+        { id: 'draft', do: 'Draft', depends_on: ['research'], agent: 'acp', model: 'm1' },
+      ],
+    },
+  ],
+}
+
+const run = {
+  runId: 'run-1',
+  sessionId: 'session-1',
+  templateId: 'tpl-1',
+  templateName: 'tech-article',
+  templateVersion: 1,
+  status: 'succeeded',
+  startedAt: 1_796_000_000_000,
+  endedAt: 1_796_000_010_000,
+  params: { topic: 'cooling' },
+  tasks: [
+    { id: 'research', status: 'done', title: 'Research', depends_on: [], output: 'notes' },
+    { id: 'draft', status: 'failed', depends_on: ['research'], agent: 'acp', error: 'boom' },
+  ],
+}
+
+describe('readTemplateCatalog', () => {
+  it('narrows every version of every template', () => {
+    const templates = readTemplateCatalog({ templates: [template] })
+    expect(templates).toHaveLength(1)
+    expect(templates?.[0]?.versions.map(version => version.version)).toEqual([1, 2])
+    expect(templates?.[0]?.versions[1]?.tasks[1]?.dependsOn).toEqual(['research'])
+  })
+
+  it('drops a template with no readable version but keeps its neighbours', () => {
+    const templates = readTemplateCatalog({ templates: [template, { id: 'broken' }] })
+    expect(templates?.map(item => item.id)).toEqual(['tpl-1'])
+  })
+
+  it('rejects a payload that is not a catalog', () => {
+    expect(readTemplateCatalog(null)).toBeUndefined()
+    expect(readTemplateCatalog({ templates: 'nope' })).toBeUndefined()
+  })
+})
+
+describe('readTemplate', () => {
+  it('keeps optional fields only when present', () => {
+    const parsed = readTemplate({ id: 'tpl-1', name: 'x', currentVersion: 1, versions: [{ version: 1, tasks: [{ id: 'a', do: 'A' }] }] })
+    expect(parsed?.description).toBeUndefined()
+    expect(parsed?.versions[0]?.createdAt).toBeUndefined()
+    expect(parsed?.versions[0]?.tasks[0]?.dependsOn).toEqual([])
+  })
+})
+
+describe('readRunCatalog', () => {
+  it('narrows a well-formed payload, edges included', () => {
+    const runs = readRunCatalog({ runs: [run] })
+    expect(runs).toHaveLength(1)
+    expect(runs?.[0]?.tasks[1]?.dependsOn).toEqual(['research'])
+    expect(runs?.[0]?.tasks[1]?.agent).toBe('acp')
+    expect(runs?.[0]?.params).toEqual({ topic: 'cooling' })
+  })
+
+  it('defaults a missing template name to the template id', () => {
+    const { templateName: _omitted, ...withoutName } = run
+    expect(readRunCatalog({ runs: [withoutName] })?.[0]?.templateName).toBe('tpl-1')
+  })
+
+  it('drops a row whose status is unknown', () => {
+    expect(readIndexedRun({ ...run, status: 'exploded' })).toBeUndefined()
+  })
+
+  it('drops a malformed row but keeps its neighbours', () => {
+    const runs = readRunCatalog({ runs: [run, { runId: 'broken' }, { ...run, runId: 'run-2' }] })
+    expect(runs?.map(item => item.runId)).toEqual(['run-1', 'run-2'])
+  })
+
+  it('reads a row written before edges were recorded', () => {
+    const legacy = { ...run, tasks: [{ id: 'research', status: 'done' }] }
+    expect(readRunCatalog({ runs: [legacy] })?.[0]?.tasks[0]?.dependsOn).toEqual([])
+  })
+})
+
+describe('readTemplateDetail', () => {
+  it('reads the template and its runs', () => {
+    const detail = readTemplateDetail({ template, runs: [run] })
+    expect(detail?.template.id).toBe('tpl-1')
+    expect(detail?.runs).toHaveLength(1)
+  })
+
+  it('rejects a payload without a readable template', () => {
+    expect(readTemplateDetail({ runs: [run] })).toBeUndefined()
+  })
+})
+
+describe('readRunDetail', () => {
+  it('reads a run whose template was deleted', () => {
+    expect(readRunDetail({ run, template: null })?.template).toBeUndefined()
+  })
+
+  it('rejects a payload without a readable run', () => {
+    expect(readRunDetail({ run: { runId: 'broken' } })).toBeUndefined()
+  })
+})
+
+describe('readPipelineView', () => {
+  it('reads the Session projection and normalizes edges', () => {
+    const view = readPipelineView({
+      runs: [{
+        runId: 'run-1',
+        templateId: 'tpl-1',
+        templateVersion: 1,
+        status: 'running',
+        startedAt: 1,
+        tasks: [{ id: 'a', status: 'in_progress', depends_on: ['b'] }],
+      }],
+    })
+    expect(view?.runs[0]?.tasks[0]?.dependsOn).toEqual(['b'])
+  })
+
+  it('rejects a value that is not the projection', () => {
+    expect(readPipelineView(undefined)).toBeUndefined()
+    expect(readPipelineView({ runs: 'nope' })).toBeUndefined()
+  })
+})

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DAG pipelines",
+    "description": "Turn a request into a named, versioned task graph where each task runs as its own subagent Session, and re-run it later with new parameters. The Pipelines page lists every template and every run on this host, each drawn as a dependency graph: a template shows its versions, and a run shows each task's live state, its output, and the parameters it was started with. Just ask in conversation — “Create a pipeline that researches this topic, drafts an article, then reviews it”, then “Run that pipeline” — and the agent saves it with pipeline_template, starts it with pipeline_run, and polls until the run settles. Follow progress as a DAG in the Pipelines tab of the right sidebar, the done/total entry in the Session header, or the host-wide Pipelines page, and ask to abort a run to stop it. Each task runs in a fresh Session, so its instruction must be self-contained; there is no retry or fan-in, and a failed task skips its dependents.",
+    "detail": "docs/DETAIL.md"
+  }
+}

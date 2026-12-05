@@ -17,14 +17,18 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { PipelineError } from './errors.ts'
+import { registerRoutes } from './http.ts'
 import { createProjection } from './projection.ts'
 import type { PipelineState, ProjectedRun } from './projection.ts'
 import { DagRun } from './run.ts'
-import type { TaskOutcome } from './run.ts'
+import type { TaskOutcome, TaskTransition } from './run.ts'
+import { foldTaskChange, MAX_INDEXED_RUNS, repairLoadedRun, runsDomain } from './run-index.ts'
+import type { RunIndexRecord } from './run-index.ts'
 import { taskDefinitionSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
 import type {
   CreateTemplateInput,
+  RunStatus,
   RunView,
   StartRunRequest,
   TaskDefinition,
@@ -76,10 +80,15 @@ export class PipelineService extends Service {
 
   private readonly resolved: Config
   private domain!: Domain<typeof templatesDomain>
+  private runs!: Domain<typeof runsDomain>
   private projection!: ProjectionHandle<PipelineState>
   private readonly live = new Map<string, { session: Session; dag: DagRun; completion: Promise<void> }>()
+  /** Host-wide run catalog in memory; see {@link loadIndex}. */
+  private readonly indexRows = new Map<string, RunIndexRecord>()
   /** Serializes template creates: the domain has no insert-if-absent primitive. */
   private createChain: Promise<unknown> = Promise.resolve()
+  /** Serializes catalog writes so the newest-400 prune cannot interleave. */
+  private indexChain: Promise<unknown> = Promise.resolve()
 
   /**
    * @param ctx - owning plugin context.
@@ -102,12 +111,17 @@ export class PipelineService extends Service {
   protected async [Service.init](): Promise<void> {
     this.domain = await this.ctx.storageDomain.open(templatesDomain)
     this.ctx.effect(() => () => this.domain.close(), 'dsh-pipeline.templates')
+    this.runs = await this.ctx.storageDomain.open(runsDomain)
+    this.ctx.effect(() => () => this.runs.close(), 'dsh-pipeline.runs-index')
     this.projection = await this.ctx.sessionProjections.register(createProjection())
     this.ctx.effect(() => () => {
       const runs = [...this.live.values()]
       for (const run of runs) run.dag.abort()
       return Promise.allSettled(runs.map(run => run.completion)).then(() => {})
     }, 'dsh-pipeline.runs')
+    registerRoutes(this.ctx, this)
+    // Rows a previous process left running cannot be revived here; close them.
+    this.loadIndex()
   }
 
   /**
@@ -207,21 +221,61 @@ export class PipelineService extends Service {
     for (const task of version.tasks) {
       const title = taskTitle(task.do)
       appendPluginRecord(session, 'plugin:dsh-pipeline/task', {
-        version: 1, runId, taskId: task.id, status: 'pending', ...title === '' ? {} : { title },
+        version: 1,
+        runId,
+        taskId: task.id,
+        status: 'pending',
+        ...title === '' ? {} : { title },
+        // Always written, empty included, so a task's edges are never mistaken
+        // for a row recorded before edges existed.
+        dependsOn: [...(task.depends_on ?? [])],
+        ...task.agent === undefined ? {} : { agent: task.agent },
       })
     }
+    // The catalog row exists before the first task runs, so the global panel can
+    // show a run — and its whole graph — from the moment `startRun` returns.
+    const startedAt = Date.now()
+    const tasks = version.tasks.map(task => {
+      const title = taskTitle(task.do)
+      return {
+        id: task.id,
+        status: 'pending' as const,
+        ...title === '' ? {} : { title },
+        depends_on: [...(task.depends_on ?? [])],
+        ...task.agent === undefined ? {} : { agent: task.agent },
+      }
+    })
+    const index: RunIndexRecord = {
+      runId,
+      sessionId: session.id,
+      templateId: record.id,
+      templateName: record.name,
+      templateVersion: version.version,
+      status: 'running',
+      startedAt,
+      ...request.params === undefined ? {} : { params: request.params },
+      tasks,
+    }
+    this.indexRows.set(runId, index)
+    this.persistIndex(runId)
     const root = this.ctx.subagents.rootOf(agent)
     const dag = new DagRun({
       tasks: version.tasks,
       ...request.params === undefined ? {} : { params: request.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
       execute: (task, prompt, signal, started) => this.executeTask(runId, runProvider, root, task, prompt, signal, started),
-      onChange: transition => this.record(() => {
-        appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...transition })
-      }),
-      onFinish: status => this.record(() => {
-        appendPluginRecord(session, 'plugin:dsh-pipeline/status', { version: 1, runId, status })
-      }),
+      onChange: transition => {
+        this.record(() => {
+          appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...transition })
+        })
+        this.updateIndexTask(runId, transition)
+      },
+      onFinish: status => {
+        this.record(() => {
+          appendPluginRecord(session, 'plugin:dsh-pipeline/status', { version: 1, runId, status })
+        })
+        this.finishIndex(runId, status)
+      },
     })
     const completion = dag.start()
       .then(async () => {
@@ -281,6 +335,111 @@ export class PipelineService extends Service {
     }
     appendPluginRecord(session, 'plugin:dsh-pipeline/status', { version: 1, runId, status: 'aborted' })
     await this.ctx.sessions.flush(session)
+    this.finishIndex(runId, 'aborted')
+  }
+
+  /**
+   * Read one catalog row by id. The row carries the recorded graph and bounded
+   * task text, so the browser detail view needs no Session access.
+   * @param runId - run id.
+   * @returns the row, or `undefined` when the catalog has no such run.
+   */
+  getIndexedRun(runId: string): RunIndexRecord | undefined {
+    return this.indexRows.get(runId)
+  }
+
+  /**
+   * Read one template without throwing, for the read-only browser surface.
+   * @param id - template id.
+   * @returns the template, or `undefined` when the id is unknown.
+   */
+  findTemplate(id: string): TemplateView | undefined {
+    const record = this.domain.table('templates').get(id)
+    return record === undefined ? undefined : templateView(record)
+  }
+
+  /**
+   * Read the host-wide run catalog, newest first. Runs are visible across every
+   * Session on this host; the row carries no task output, which stays in the
+   * owning Session's log.
+   * @param limit - maximum rows to return; clamped to the retained window.
+   * @returns catalog rows, newest first.
+   */
+  listIndexedRuns(limit = MAX_INDEXED_RUNS): RunIndexRecord[] {
+    const clamped = Math.min(Math.max(1, Math.trunc(limit)), MAX_INDEXED_RUNS)
+    return [...this.indexRows.values()]
+      .sort((left, right) => right.startedAt - left.startedAt)
+      .slice(0, clamped)
+  }
+
+  /**
+   * Apply one change to a catalog row and persist it. The in-memory map is the
+   * authority for this process, so a burst of task transitions folds in order
+   * instead of each re-reading a stale persisted snapshot.
+   * @param runId - run to change.
+   * @param mutate - pure update from the current row to the next one.
+   */
+  private applyIndex(runId: string, mutate: (record: RunIndexRecord) => RunIndexRecord): void {
+    const current = this.indexRows.get(runId)
+    if (current === undefined) return
+    this.indexRows.set(runId, mutate(current))
+    this.persistIndex(runId)
+  }
+
+  /**
+   * Queue a durable write of the row's current value, then prune the oldest rows
+   * beyond the retention window. Reading the map here, not at call time, keeps a
+   * burst of transitions from writing an older snapshot over a newer one.
+   * @param runId - row to persist.
+   */
+  private persistIndex(runId: string): void {
+    this.indexChain = this.indexChain.then(async () => {
+      const row = this.indexRows.get(runId)
+      if (row === undefined) return
+      const table = this.runs.table('runs')
+      await table.put(runId, row)
+      if (this.indexRows.size <= MAX_INDEXED_RUNS) return
+      const oldest = [...this.indexRows.values()]
+        .sort((left, right) => left.startedAt - right.startedAt)
+        .slice(0, this.indexRows.size - MAX_INDEXED_RUNS)
+      for (const row of oldest) {
+        this.indexRows.delete(row.runId)
+        await table.delete(row.runId)
+      }
+    }).catch((error: unknown) => {
+      this.ctx.logger.warn(`dsh-pipeline: run catalog write failed: ${renderError(error)}`)
+    })
+  }
+
+  /**
+   * Seed the catalog map from storage, closing rows a previous process left
+   * `running`. The catalog carries no output, so the row is terminal here while
+   * its Session log keeps the detail.
+   */
+  private loadIndex(): void {
+    for (const [, record] of this.runs.table('runs').entries()) {
+      const repaired = repairLoadedRun(record, Date.now())
+      this.indexRows.set(repaired.runId, repaired)
+      if (repaired !== record) this.persistIndex(repaired.runId)
+    }
+  }
+
+  /**
+   * Fold one task transition into the catalog row.
+   * @param runId - owning run.
+   * @param transition - the task state that just changed.
+   */
+  private updateIndexTask(runId: string, transition: TaskTransition): void {
+    this.applyIndex(runId, record => foldTaskChange(record, transition))
+  }
+
+  /**
+   * Mark the catalog row terminal.
+   * @param runId - owning run.
+   * @param status - the terminal run status.
+   */
+  private finishIndex(runId: string, status: Exclude<RunStatus, 'running'>): void {
+    this.applyIndex(runId, record => ({ ...record, status, endedAt: record.endedAt ?? Date.now() }))
   }
 
   private runView(session: Session, runId: string): RunView {
@@ -296,12 +455,13 @@ export class PipelineService extends Service {
     task: TaskDefinition,
     prompt: string,
     signal: AbortSignal,
-    started: (childSessionId: string) => void,
+    started: (childSessionId: string, provider: string) => void,
   ): Promise<TaskOutcome> {
     // AbortSignal.any covers both the run's cancellation and the per-task deadline.
     const taskSignal = AbortSignal.any([signal, AbortSignal.timeout(this.resolved.taskTimeoutMs)])
+    const provider = task.agent ?? runProvider
     const activation = await this.ctx.subagents.startActivation({
-      provider: task.agent ?? runProvider,
+      provider,
       label: `pipeline ${runId} ${task.id}`,
       delivery: 'caller',
       parent: root,
@@ -309,7 +469,7 @@ export class PipelineService extends Service {
       signal: taskSignal,
       ...task.model === undefined ? {} : { agentOptions: { model: task.model } },
     })
-    started(activation.childId)
+    started(activation.childId, provider)
     try {
       const result = await Promise.race([activation.result, rejectionOnAbort(taskSignal)])
       if (result.stopReason !== 'completed') {

@@ -28,6 +28,77 @@ pnpm dsh plugin --profile <profile> add ../dsh-pipeline
 
 The bundle patch adds two rows: `pipeline` (the `ctx.pipelines` service) and `pipeline-tools` (the two model-facing tools). Requires a released `dsh >= 0.2.2-rc.3 < 0.3.0`.
 
+## Using it
+
+**The UI is read-only.** There is no authoring form and no run button: creating a template and starting, polling, or aborting a run all happen by asking the agent in conversation, and it calls the two tools itself. The browser half is a **catalog view** — the Pipelines page (templates and their runs as DAGs) plus the Session panel and header entry. See [Web UI](#web-ui).
+
+### Thirty-second start
+
+Paste this into the conversation (verified end to end here; it finished in about 5 seconds):
+
+> Create a pipeline "demo": step one says in one sentence that the run works; step two rewrites that sentence and prints it, depending on step one. Run it as soon as it exists.
+
+The agent then does four things:
+
+1. `pipeline_template` (`create`) → returns a template id such as `tpl-3e3fb3566297`
+2. `pipeline_run` (`start`) → returns a `run_id` immediately; tasks run in the background
+3. `pipeline_run` (`get`) → polls until `succeeded` / `failed`
+4. Reads each task's `output` back to you
+
+Three things then appear in the UI: a **`2/2` progress entry in the top-right of the Session header**; the **"Pipelines" tab in the right sidebar**, where the run draws as a DAG with each task's state, duration, and output; and the run also shows up on the **Pipelines page** under Instances, next to its template under Templates.
+
+### Where templates are saved
+
+Templates are not stored in a Session; they live in the **host-level** storage domain:
+
+```
+~/.dsh/storages/dsh_pipeline_templates.json
+```
+
+So:
+
+- **Templates are reused across Sessions and projects.** A pipeline created in Session A runs from Session B by asking for it there — no need to recreate it.
+- **Runs belong to their Session, but the catalog is host-wide.** Only the owning Session's header and sidebar panel show a run's live progress through the projection, and `listRuns` never sees another Session's runs. The **Pipelines page** lists runs from every Session, read from a derived host catalog, so you can find work started anywhere. To run the same template elsewhere, `start` it again from that Session.
+- To see what exists, ask the agent to list the templates; it calls `pipeline_template` with `action: "list"`.
+- To change a pipeline, do not create a new one: `create` again with the same `template_id` to append a version. Earlier versions stay intact and a run can pin `template_version`.
+
+### A real example
+
+Create a three-step article pipeline (once; it stays available afterwards):
+
+> Create a pipeline "tech-article": research liquid-cooling data centers, write an 800-word article from it, then fact-check the article. Each step depends on the previous one.
+
+The agent calls `pipeline_template` with these `tasks`:
+
+```json
+[
+  { "id": "research", "do": "Research liquid-cooling data centers; return a bullet list of findings", "output": "research notes" },
+  { "id": "draft", "do": "Write an 800-word article from the research notes", "depends_on": ["research"], "output": "article draft" },
+  { "id": "factcheck", "do": "Fact-check the article and list any wrong claims", "depends_on": ["draft"], "output": "issue list" }
+]
+```
+
+After that, every new article is a run, not a new template, with that run's inputs passed as `params`:
+
+> Run the tech-article pipeline with params `{ "topic": "liquid-cooling data centers" }`.
+
+### Three ways to watch progress
+
+| Where | How | What you see |
+|---|---|---|
+| In conversation | Ask "how is the pipeline going?" | The agent reads `pipeline_run` `get` and reports each task's status and output |
+| Session header | Click the `2/3` entry at the top right | Opens the sidebar panel; the second button jumps to the Pipelines page |
+| Sidebar panel | The "Pipelines" tab, newest run first | Per run: `template vN`, status, `done/total`, elapsed, and its **DAG**; per task: status glyph, title, duration, error, output behind a disclosure |
+| Pipelines page | The sidebar's Pipelines icon | Every template as a DAG with its versions, and every run as a DAG with live state, task table, and parameters |
+
+To stop mid-run, say "abort that run". The agent calls `pipeline_run` with `action: "abort"`; remaining tasks are recorded as skipped.
+
+### Worth knowing
+
+- Every task runs in **its own new Session**, which sees none of your conversation with the main agent. Write each task's `do` as a complete, self-contained instruction; the child gets only `do`, the run `params`, and its upstream tasks' outputs.
+- Tasks are wired by `depends_on`. When one fails, its transitive dependents are skipped and the run is recorded as `failed`.
+- Provider failures (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`) are raised before any task starts; see the next section.
+
 ## Configuration
 
 | field | default | meaning |
@@ -54,28 +125,152 @@ A task may also set `agent` to pick a different registered provider and `model` 
 
 ## State
 
-Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`), so they survive Sessions and are shared by every Session on the host.
+Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`), persisted as `$DSH_HOME/storages/dsh_pipeline_templates.json`, so they survive Sessions and are shared by every Session on the host. Deleting that file clears every template.
 
 Runs are appended to the owning Session's log as `plugin:dsh-pipeline/run`, `/task`, and `/status` records, and rebuilt by the `pipeline` Session projection. A run belongs to the Session that started it; `listRuns` never sees another Session's runs. The projection retains the newest 50 runs per Session.
 
 ## Web UI
 
-The package also ships a browser half (`exports["./client"]`, declared through `dsh.client`), so `dsh web` picks it up with no change to the harness or the profile's patch:
+The package ships a browser half (`exports["./client"]`, declared through `dsh.client`), so `dsh web` picks it up with no change to the harness or the profile's patch. There are two surfaces: a **Pipelines page** for the host-wide catalog, and **Session surfaces** for the runs of one conversation.
 
-- A **header entry** (`conversation.session.header.utilities`) shows the newest run's `done/total` and opens the panel. It renders nothing until the Session has a run.
-- A **right-sidebar tab** ("Pipelines", `sidebarRightTabs` kind `pipeline`) lists runs newest first. Each run header shows `templateId vN`, status, `done/total`, and elapsed time; each task row shows a status icon, the task title, its duration, the error text, and the output behind a disclosure. Durations tick once a second while a run is running. The tab is also advertised in the sidebar guide.
-- Task titles come from the first line of the task's `do` (capped at 120 code units), written with the initial `pending` record. Runs recorded before this field existed fall back to the task id.
+### The Pipelines page
 
-Data flows through the existing `pipeline` Session projection; the browser bundle registers into slots and reads `useProjection('pipeline')`, so no polling reaches the server. UI copy is locale-owned (`dsh-pipeline` namespace, `zh` and `en`).
+A first-class main panel (sidebar icon, order 20, beside the host's own global panels), read-only, with two tabs:
+
+**Templates** — one card per template: name, id, description, current version, task count, version count, and a small strip of its nodes. Clicking a card opens the template:
+
+- a **version picker**, so any version ever committed can be inspected;
+- the version drawn as a **DAG** (see below);
+- a task table: id, dependencies, expected output, and any per-task provider or model;
+- every run of that template, with status, progress, start time, elapsed time, and a jump to the owning Session.
+
+**Instances** — every run on this host, newest first: run id, session, template and version, status, `done/total` with a progress meter, start time, elapsed time, and two actions (open the run, open its session). A status chip row filters the table.
+
+Clicking a run opens it:
+
+- status, progress, elapsed time, session id;
+- the **run DAG**, each node coloured and glyph-marked by its live state;
+- a task table with each task's dependencies, error, and recorded output behind a disclosure;
+- the run's `params` as JSON.
+
+### The DAG
+
+Both a template version and a run are drawn as a layered dependency graph:
+
+- **Layered layout** — roots on the first level, every edge pointing to a later level, so the picture reads left-to-right (or top-to-bottom) with no crossings inside a level. Fan-out and fan-in both render.
+- **State is never colour alone** — every node carries a glyph (`○` pending, `◐` running, `●` done, `✕` failed, `⤼` skipped) and its localized label. Edges take the running style (a moving dash) when their target is in flight.
+- **Toolbar** — flip between horizontal and vertical layout, zoom in/out (35 %–180 %), reset, fullscreen, and export the graph as a PNG.
+- **Node detail** — clicking a node opens a side panel with its id, state, dependencies, instruction, output or error. In a run detail the same click highlights the task's table row.
+
+Layout is a pure function (`src/dag.ts`) shared by the host program and the bundle, so it is unit-tested without a DOM.
+
+### Session surfaces
+
+- A **header entry** (`conversation.session.header.utilities`) shows the newest run's `done/total`, opens the panel, and carries a second button that jumps to the Pipelines page. It renders nothing until the Session has a run.
+- A **right-sidebar tab** ("Pipelines", `sidebarRightTabs` kind `pipeline`) lists this Session's runs newest first. Each run expands to its **DAG** plus one row per task with a status glyph, the task title, its duration, the error text, and the output behind a disclosure. Durations tick once a second while a run is running.
+
+Session run state arrives through the `pipeline` Session projection, so no polling reaches the server. The Pipelines page reads the host catalog over HTTP.
+
+### Host routes
+
+One prefix carries the whole read-only catalog, registered on the Web carrier for the plugin's lifetime:
+
+| Route | Body |
+|---|---|
+| `GET /api/dsh-pipeline/templates` | every template with all versions |
+| `GET /api/dsh-pipeline/templates/{id}` | that template and its runs |
+| `GET /api/dsh-pipeline/runs[?limit=N]` | the run catalog, newest first |
+| `GET /api/dsh-pipeline/runs/{id}` | that run and, when it still exists, its template |
+
+Requests are authenticated exactly like every other `/api` route, and no route writes. Creating a template and starting, polling, or aborting a run stay on the agent tools, which carry the calling Agent the run belongs to — so no browser surface can start work in someone else's Session.
+
+Task titles come from the first line of a task's `do` (capped at 120 code units) and task edges from its `depends_on`, both written before the first task runs, so a run draws its whole graph from the moment it starts. Rows recorded before edges were written appear as edgeless nodes.
+
+UI copy is locale-owned (`dsh-pipeline` namespace, `zh` and `en`).
 
 Client sources live in `src/client/` (React + TSX). The host program excludes that directory; `tsconfig.client.json` type-checks it with DOM and JSX, and `scripts/build-client.mjs` bundles it with esbuild into the single `lib/client.js` that the web host serves from the plugin's `/plugins/` resource path. `pnpm build` runs both `tsc` and that script; `pnpm typecheck` checks all three programs.
 
+## Capability comparison with harness_framework
+
+dsh-pipeline is a port of harness_framework, but **only the scheduling core was ported — not the reliability or collaboration layers.** What exists today:
+
+| Capability | harness_framework | dsh-pipeline |
+|---|---|---|
+| Templates / immutable versions | ✅ | ✅ append-a-version, older ones kept |
+| DAG dependency scheduling | ✅ Aggregator polling | ✅ in-memory DAG, event-driven |
+| Bounded concurrency | ✅ | ✅ `maxConcurrentTasks` |
+| Task execution unit | ✅ ACP process | ✅ child Session (spawn / ACP provider) |
+| Template persistence across Sessions | ✅ | ✅ storage domain |
+| **Template list with a DAG per template** | ✅ agent_dashboard | ✅ Pipelines page → Templates, version picker, DAG |
+| **Instance list with a DAG per instance** | ✅ agent_dashboard | ✅ Pipelines page → Instances, live-state DAG |
+| **Runs visible across Sessions** | ✅ WebAPI + dashboard | ✅ host catalog (`dsh_pipeline_runs`) + one read-only `/api/dsh-pipeline` prefix |
+| **Per-task output in the UI** | ✅ task drawer + session timeline | ✅ output disclosure in the run detail and the Session panel |
+| **Create / start / abort from the browser** | ✅ control API and dialogs | ❌ agent tools only, by design |
+| **Version diff between template versions** | ✅ | ❌ all versions viewable, but not diffed |
+| **Task-scoped detail page (attempts, events, artifacts)** | ✅ | ❌ one DAG + one table per run |
+| Retry / Attempts | ✅ Watchdog | ❌ one shot, no retry |
+| Failure taxonomy | ✅ six kinds | ❌ a single error string |
+| Recovery policy (PRIMARY/NARROWED/DEGRADED/HUMAN) | ✅ | ❌ |
+| Budgets and circuit breakers | ✅ tokens/cost/tool calls/wall clock | ❌ per-task timeout only |
+| Checkpoint / resume | ✅ versioned checkpoints | ❌ a restart leaves `interrupted`, never resumes |
+| Pause / resume | ✅ control API | ❌ abort only |
+| Evaluator / review loop | ✅ | ❌ |
+| Completion contract / artifact checks | ✅ required_artifacts/gates | ❌ `output` is a hint, never verified |
+| Idempotency / compensation tasks | ✅ side-effects ledger | ❌ |
+| ChangeSet / incremental invalidation | ✅ | ❌ |
+| Dynamic task proposals | ✅ proposal protocol | ❌ |
+| Workspace isolation | ✅ worktree / controlled copy | ❌ uses the caller's cwd |
+| fan-in | ⚠️ limited | ❌ |
+
+In one sentence: **a working DAG executor, not a full orchestration control plane.** What is missing is the reliability layer (retry / resume / budgets) and the collaboration layer (review / proposals / change sets). To close the gap, do retry first, then checkpoint resume, then the failure taxonomy, then budgets — the state model of the first three decides everything after them.
+
+## The host catalog
+
+The Pipelines page does not read Session logs. It reads a **derived host catalog**, written by the scheduler and served over HTTP, so it can list work started in any Session without opening one.
+
+Both stores live under `$DSH_HOME/storages/`:
+
+```
+~/.dsh/storages/dsh_pipeline_templates.json # templates and their versions
+~/.dsh/storages/dsh_pipeline_runs.json      # cross-Session run catalog, newest 400
+```
+
+**The catalog is derived, not the source of truth**: a run's full detail stays in the owning Session's log, while the catalog holds identity, status, the recorded graph (each task's `depends_on`, provider), and each task's output or error, clamped to 8 000 characters per task. So:
+
+- Deleting `dsh_pipeline_runs.json` loses the catalog but no run's real record; the Session log still holds it.
+- On startup, rows a previous process left `running` are marked `aborted` with their unfinished tasks `skipped`, because no scheduler in this process can take them over.
+- The catalog is bounded to the newest 400 runs; older rows are pruned on write.
+- Each task's text is clamped on write, so one runaway output cannot grow the catalog without limit.
+
+### Three implementation constraints in the catalog writes
+
+All three were found by measurement; keep them when changing this code:
+
+1. **The in-process Map is the write authority.** Re-reading the row from storage before every change loses updates: `put` is asynchronous, so a burst of `in_progress → done` transitions all start from the same stale snapshot and later writes clobber earlier ones. The catalog folds in the Map first, queues the durable write per run id, and reads that id's *current* value inside the queue instead of the snapshot taken at call time.
+2. **One path prefix, one route.** The Web carrier dispatches by longest matching prefix, while the Connection transport mounts its own handler at `/api`. Registering a second plugin prefix (or two overlapping ones) fights that dispatch order: the collection route shadowed the detail route and answered 404 for `/runs/{id}`. The plugin therefore claims **one** prefix, `/api/dsh-pipeline`, and dispatches every shape below it itself.
+3. **A `Connection` Fetch route path must carry the `/api` prefix**, and exact routes match on the full pathname. A prefix route on `webServer` is the honest tool for a path with an id in it; the list routes were moved onto the same single prefix rather than split across two registries.
+
 ## Known limitations
 
-- No retry, approval, output validation, failure rollback, pause/resume, or fan-in modes. A failed task skips its transitive dependents; that is the whole failure policy.
+- No retry, approval, output validation, failure rollback, pause/resume, or fan-in modes. A failed task skips its transitive dependents; that is the whole failure policy. See the capability comparison above for the full gap against harness_framework.
 - Tasks execute as child Sessions of the calling agent's root, with `delivery: 'caller'`: no completion notification reaches the model, so progress is poll-only.
-- A run that was still `running` when the process stopped reads back as `interrupted` from the tools. It never resumes; `abort` closes it by recording the remaining tasks as skipped and the run as `aborted`. The Web panel reads the projection, which carries no liveness, so such a run keeps showing as running there until `abort` records the terminal state.
-- The panel is read-only: it has no abort control and no link into a task's child Session, and it shows each task's final `output` rather than the child Session's stream.
+- A run that was still `running` when the process stopped reads back as `interrupted` from the tools. It never resumes; `abort` closes it by recording the remaining tasks as skipped and the run as `aborted`. The Session panel reads the projection, which carries no liveness, so such a run keeps showing as running there until `abort` records the terminal state.
+- Both browser surfaces are **read-only**: they show runs and task output but have no abort control and no link into a task's child Session.
+- The DAG is a rendering, not an editor: nodes cannot be moved, and the layout is recomputed from `depends_on` alone. A template's version selected in the page is client-side state, so a reload returns to the current version.
+- Task output shown on the Pipelines page is the catalog's clamped copy (8 000 characters); the untouched text is in the Session log.
 - `plugin:` records are best-effort across Session-format migrations; run history is not a durable audit log.
 - External providers (`acp`, `codex`, `claude-code`) only accept plain text in and out here. The only capability-based option passed is a task's `model`, through `agentOptions`, and only to providers that declare support; `outputSchema`, presets, and the remaining agent options are not passed.
 - The plugin lives outside `packages/`, so the harness's coverage, snapshot, and documentation gates do not cover it.
+
+## Development
+
+```sh
+pnpm install
+pnpm build       # tsc (host) + esbuild (browser bundle)
+pnpm typecheck   # host, client, and test programs
+pnpm test        # vitest: scheduler, catalog, routes, DAG layout, wire parsing, and rendered pages
+```
+
+The test suite mounts the pages in jsdom and asserts on the DOM, so a change that breaks the graph or the copy fails a test rather than only a screenshot. `tests/render.spec.tsx` and `tests/pages.spec.tsx` stub the UI primitives package (it imports CSS modules and peer packages Node cannot load) and assert on structure and localized copy.
+
+> ⚠️ **Restart `dsh web` after updating the host half**: the process caches the plugin's `package.json` exports resolution and the loaded host modules, and HMR ignores them because the plugin is installed through `node_modules`. The browser bundle is re-read on the next page load; the host routes are not. Toggling the plugin off and on in the profile also re-registers its services without a full restart.

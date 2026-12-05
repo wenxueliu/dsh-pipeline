@@ -39,6 +39,9 @@ const result = await build({
   write: false,
   logLevel: 'warning',
   legalComments: 'none',
+  // `styles.css` is imported as text, so the plugin ships one file and injects
+  // its own <style> at apply time.
+  loader: { '.css': 'text' },
 })
 
 const produced = result.outputFiles[0]?.text
@@ -47,14 +50,13 @@ const css = readFileSync(stylesheet, 'utf8')
 const body = produced.trimEnd().replace(/^"use strict";\n/, '')
 const indented = body.split('\n').map(line => `    ${line}`).join('\n')
 
+// The stylesheet travels inside the bundle as a string that `apply` injects
+// through `ctx.effect`, so unloading the plugin removes it. A `meta().
+// stylesheets` declaration is ignored by the module loader.
 const file = `window.__ModuleLoader__.load({
   id: 'dsh-pipeline',
   meta() {
-    return {
-      stylesheets: {
-        'pipeline.css': { text: () => ${JSON.stringify(css)} },
-      },
-    }
+    return {}
   },
   factory(require) {
     'use strict';

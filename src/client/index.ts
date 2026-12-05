@@ -1,7 +1,8 @@
 /**
  * Browser half of dsh-pipeline: registers the `pipeline` right-sidebar page type,
- * its panel body, and the Session-header entry that opens it. Run state comes from
- * the `pipeline` Session projection; this bundle performs no host calls.
+ * its panel body, the Session-header entry that opens it, and the host-wide
+ * Pipelines page with its sidebar entry. Session run state comes from the
+ * `pipeline` Session projection; the page reads the host catalog over HTTP.
  * @module dsh-pipeline/client
  */
 
@@ -9,6 +10,9 @@ import type { ClientContext } from './contract.ts'
 import { en, NS, zh } from './locales.ts'
 import { PipelineButton } from './PipelineButton.tsx'
 import { PipelinePanel } from './PipelinePanel.tsx'
+import styles from './styles.css'
+import { WorkflowsIcon } from './WorkflowsIcon.tsx'
+import { WorkflowsPage } from './WorkflowsPage.tsx'
 
 /** Services whose registries and seats this bundle contributes to. */
 export const inject = ['slots', 'locale', 'sidebarRightTabs', 'sidebarRight']
@@ -19,12 +23,25 @@ const KIND = 'pipeline'
 const ID = 'dsh-pipeline'
 /** Position of the panel's guide entry among every provider's entries. */
 const GUIDE_ORDER = 50
+/** Global panel id: the sidebar entry and the `main` seat share this key. */
+const WORKFLOWS_PANEL = 'workflows'
+/** Sidebar order for the Pipelines entry, beside the host's own global panels. */
+const WORKFLOWS_ORDER = 20
 
 /**
- * Register the panel, its tab type, and the header entry.
+ * Register the panel, its tab type, the header entry, and the Pipelines page.
  * @param ctx - browser context carrying slots, locale, and the right sidebar.
  */
 export function apply(ctx: ClientContext): void {
+  // The module loader ignores `meta().stylesheets`, so the sheet this bundle
+  // carries is injected here and removed when the plugin unloads.
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = NS
+    tag.textContent = styles
+    document.head.appendChild(tag)
+    return () => { tag.remove() }
+  }, 'dsh-pipeline: stylesheet')
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-pipeline: dictionaries')
   const t = ctx.locale.bind(NS)
   ctx.effect(() => ctx.sidebarRightTabs.register({
@@ -51,6 +68,28 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     inject: () => ({
       openPanel: () => { ctx.sidebarRight.openTab(KIND) },
+      openCatalog: () => { ctx.get('layout')?.selectPanel?.(WORKFLOWS_PANEL) },
     }),
   }, PipelineButton)), 'dsh-pipeline: header entry')
+
+  // Pipelines page: a first-class sidebar panel, not a Session surface.
+  ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
+    name: 'main',
+    key: WORKFLOWS_PANEL,
+    locale: NS,
+    inject: () => ({
+      // Resolved per click, so a profile without the workspace UI still renders
+      // the page and simply cannot navigate.
+      openSession: (sessionId: string) => {
+        ctx.get('uiWorkspace')?.openSession?.({ sessionId })
+      },
+    }),
+  }, WorkflowsPage)), 'dsh-pipeline: workflows page')
+  ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist',
+    id: WORKFLOWS_PANEL,
+    order: WORKFLOWS_ORDER,
+    locale: NS,
+    label: () => t('workflows.title'),
+  }, WorkflowsIcon)), 'dsh-pipeline: workflows entry')
 }

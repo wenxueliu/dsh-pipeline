@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "流水线工具",
+    "description": "智能体用来驱动流水线的两个工具：pipeline_template 创建并追加任务图版本，pipeline_run 启动 run、轮询状态、列出 run 以及中止 run。"
+  }
+}
