@@ -50,8 +50,6 @@ export interface TemplateDetailPayload {
 /** Everything one run detail view needs. */
 export interface RunDetailPayload {
   run: RunIndexRecord
-  /** The template as it is today; `undefined` when it has since been deleted. */
-  template: TemplateView | undefined
 }
 
 /** Headers every catalog answer carries: never cache a live catalog. */
@@ -126,7 +124,9 @@ export async function handleCatalogRequest(pipelines: PipelineService, request: 
     }
     const run = pipelines.getIndexedRun(id)
     if (run === undefined) return json({ error: `unknown pipeline run "${id}"` }, 404)
-    return json({ run, template: pipelines.findTemplate(run.templateId) } satisfies RunDetailPayload)
+    // The row already names its template and version, which is all the detail
+    // view shows; shipping the whole template here would be dead weight.
+    return json({ run } satisfies RunDetailPayload)
   }
 
   if (collection === 'templates') {

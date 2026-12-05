@@ -189,8 +189,10 @@ Clicking a run opens it:
 
 - status, progress, elapsed time, session id;
 - the **run DAG**, each node coloured and glyph-marked by its live state;
-- a task table with each task's dependencies, error, and recorded output behind a disclosure;
+- a task table with each task's **runtime** (the provider and the model, preset, and knobs it actually started with), its dependencies, error, and recorded output behind a disclosure;
 - the run's `params` as JSON.
+
+The runtime column reads the resolution the run recorded with itself, so it stays truthful after the template gains a version with different routing. A row recorded before resolutions existed falls back to the fields the catalog kept, and shows `—` where nothing was recorded rather than inventing a value.
 
 ### The DAG
 

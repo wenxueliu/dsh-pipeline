@@ -112,8 +112,13 @@ describe('readTemplateDetail', () => {
 })
 
 describe('readRunDetail', () => {
-  it('reads a run whose template was deleted', () => {
-    expect(readRunDetail({ run, template: null })?.template).toBeUndefined()
+  it('reads a run the catalog recorded', () => {
+    expect(readRunDetail({ run })?.run.runId).toBe('run-1')
+  })
+
+  it('keeps a run whose template is gone: the row names it already', () => {
+    // The payload carries no template; the page shows the row's own name.
+    expect(readRunDetail({ run, template: null })?.run.templateName).toBe('tech-article')
   })
 
   it('rejects a payload without a readable run', () => {
@@ -139,5 +144,50 @@ describe('readPipelineView', () => {
   it('rejects a value that is not the projection', () => {
     expect(readPipelineView(undefined)).toBeUndefined()
     expect(readPipelineView({ runs: 'nope' })).toBeUndefined()
+  })
+})
+
+describe('resolved run configuration', () => {
+  const withConfig = {
+    ...run,
+    config: {
+      research: { provider: 'spawn', model: 'm1' },
+      draft: { provider: 'spawn', model: 'm2', reasoningEffort: 'high', maxTokens: 900, agentPreset: 'coder' },
+    },
+    tasks: [
+      { id: 'research', status: 'done', depends_on: [], agent: 'spawn', model: 'm1' },
+      { id: 'draft', status: 'done', depends_on: ['research'], agent: 'spawn', model: 'm2', agentPreset: 'coder' },
+    ],
+  }
+
+  it('reads the per-task resolution a run recorded', () => {
+    const parsed = readRunCatalog({ runs: [withConfig] })?.[0]
+    expect(parsed?.config?.draft).toEqual({
+      provider: 'spawn',
+      model: 'm2',
+      reasoningEffort: 'high',
+      maxTokens: 900,
+      agentPreset: 'coder',
+    })
+  })
+
+  it('reads the per-task model and preset the catalog kept', () => {
+    const parsed = readRunCatalog({ runs: [withConfig] })?.[0]
+    expect(parsed?.tasks[1]?.model).toBe('m2')
+    expect(parsed?.tasks[1]?.agentPreset).toBe('coder')
+  })
+
+  it('omits the config entirely for a row written before resolutions existed', () => {
+    const legacy = { ...run, tasks: [{ id: 'research', status: 'done', depends_on: [] }] }
+    expect(readRunCatalog({ runs: [legacy] })?.[0]?.config).toBeUndefined()
+  })
+
+  it('drops an entry with no usable provider but keeps its neighbours', () => {
+    const partial = { ...withConfig, config: { research: { provider: 'spawn' }, draft: { model: 'm2' } } }
+    expect(readRunCatalog({ runs: [partial] })?.[0]?.config).toEqual({ research: { provider: 'spawn' } })
+  })
+
+  it('rejects a config that is not an object', () => {
+    expect(readRunCatalog({ runs: [{ ...withConfig, config: 'nope' }] })?.[0]?.config).toBeUndefined()
   })
 })

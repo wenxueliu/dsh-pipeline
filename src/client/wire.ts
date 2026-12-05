@@ -98,6 +98,15 @@ export interface TemplateSummaryView {
   versions: TemplateVersionView[]
 }
 
+/** One task's resolved child configuration, as a run recorded it. */
+export interface TaskConfigView {
+  provider: string
+  model?: string
+  reasoningEffort?: string
+  maxTokens?: number
+  agentPreset?: string
+}
+
 /** One catalog row of the host-wide run index. */
 export interface IndexedTaskView {
   id: string
@@ -105,6 +114,8 @@ export interface IndexedTaskView {
   title?: string
   dependsOn: string[]
   agent?: string
+  model?: string
+  agentPreset?: string
   output?: string
   error?: string
 }
@@ -120,6 +131,8 @@ export interface IndexedRunView {
   startedAt: number
   endedAt?: number
   params?: unknown
+  /** Resolved per-task configuration, keyed by task id; absent in older rows. */
+  config?: Record<string, TaskConfigView>
   tasks: IndexedTaskView[]
 }
 
@@ -131,10 +144,9 @@ export interface TemplateDetailView {
   defaults: { defaultProvider: string }
 }
 
-/** One run detail payload: the run plus the template it was started from. */
+/** One run detail payload: the run the catalog recorded. */
 export interface RunDetailView {
   run: IndexedRunView
-  template?: TemplateSummaryView
 }
 
 const TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'in_progress', 'done', 'failed', 'skipped'])
@@ -262,6 +274,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
   }
   const templateName = text(value.templateName)
   const endedAt = count(value.endedAt)
+  const config = readTaskConfigMap(value.config)
   return {
     runId,
     sessionId,
@@ -272,8 +285,36 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
     startedAt,
     ...endedAt === undefined ? {} : { endedAt },
     ...value.params === undefined ? {} : { params: value.params },
+    ...config === undefined ? {} : { config },
     tasks,
   }
+}
+
+/**
+ * Narrow a run's resolved per-task configuration.
+ * @param value - the raw `config` object.
+ * @returns the entries with a usable provider, or `undefined` when none is usable.
+ */
+function readTaskConfigMap(value: unknown): Record<string, TaskConfigView> | undefined {
+  if (!isRecord(value)) return undefined
+  const config: Record<string, TaskConfigView> = {}
+  for (const [taskId, entry] of Object.entries(value)) {
+    if (!isRecord(entry)) continue
+    const provider = text(entry.provider)
+    if (provider === undefined) continue
+    const model = text(entry.model)
+    const reasoningEffort = text(entry.reasoningEffort)
+    const maxTokens = count(entry.maxTokens)
+    const agentPreset = text(entry.agentPreset)
+    config[taskId] = {
+      provider,
+      ...model === undefined ? {} : { model },
+      ...reasoningEffort === undefined ? {} : { reasoningEffort },
+      ...maxTokens === undefined ? {} : { maxTokens },
+      ...agentPreset === undefined ? {} : { agentPreset },
+    }
+  }
+  return Object.keys(config).length === 0 ? undefined : config
 }
 
 /**
@@ -432,9 +473,7 @@ export function readTemplateDetail(value: unknown): TemplateDetailView | undefin
 export function readRunDetail(value: unknown): RunDetailView | undefined {
   if (!isRecord(value)) return undefined
   const run = readIndexedRun(value.run)
-  if (run === undefined) return undefined
-  const template = readTemplate(value.template)
-  return template === undefined ? { run } : { run, template }
+  return run === undefined ? undefined : { run }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

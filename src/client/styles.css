@@ -1132,3 +1132,22 @@
   font-size: 12px;
   line-height: 1.7;
 }
+
+/* Run detail: the runtime a task actually started with. */
+.dsh-pipeline-runtime {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.dsh-pipeline-runtimeModel {
+  overflow-wrap: anywhere;
+}
+
+.dsh-pipeline-runtimeExtra {
+  color: var(--dsw-alias-label-quaternary);
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  font-size: 10px;
+}

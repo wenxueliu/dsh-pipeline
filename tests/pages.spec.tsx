@@ -407,3 +407,66 @@ describe('template configuration view', () => {
     expect(container.textContent).not.toMatch(/\{\w+\}/u)
   })
 })
+
+describe('run detail runtime configuration', () => {
+  const routed: IndexedRunView = {
+    ...run,
+    config: {
+      research: { provider: 'spawn', model: 'm1' },
+      draft: { provider: 'spawn', model: 'm2', reasoningEffort: 'high', maxTokens: 900, agentPreset: 'coder' },
+    },
+    tasks: [
+      { id: 'research', status: 'done', title: 'Research cooling', dependsOn: [], output: 'notes', agent: 'spawn', model: 'm1' },
+      { id: 'draft', status: 'done', title: 'Draft 800 words', dependsOn: ['research'], agent: 'spawn', model: 'm2', agentPreset: 'coder' },
+    ],
+  }
+
+  const openDetail = async (row: IndexedRunView) => {
+    catalog.fetchRuns.mockResolvedValue([row])
+    catalog.fetchRunDetail.mockResolvedValue({ run: row, template: templates[0] })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} initialRunId={row.runId} />,
+    )
+    await act(async () => { await Promise.resolve() })
+    return container
+  }
+
+  it('shows the model, preset, and knobs each task actually ran with', async () => {
+    const container = await openDetail(routed)
+    const rows = [...container.querySelectorAll('.dsh-pipeline-table tbody tr')]
+    const draft = rows.find(row => row.textContent?.includes('draft')) as Element
+    const text = draft.textContent ?? ''
+    expect(text).toContain('spawn')
+    expect(text).toContain('m2')
+    expect(text).toContain('coder')
+    expect(text).toContain('effort=high')
+    expect(text).toContain('maxTokens=900')
+  })
+
+  it('falls back to the per-task catalog fields when no resolution was recorded', async () => {
+    const legacy: IndexedRunView = {
+      ...run,
+      tasks: [{ id: 'solo', status: 'done', title: 'Solo', dependsOn: [], agent: 'acp', model: 'kept-model' }],
+    }
+    const container = await openDetail(legacy)
+    const text = container.textContent ?? ''
+    expect(text).toContain('acp')
+    expect(text).toContain('kept-model')
+  })
+
+  it('renders an absent runtime as a dash rather than a blank cell', async () => {
+    const bare: IndexedRunView = {
+      ...run,
+      tasks: [{ id: 'solo', status: 'pending', title: 'Solo', dependsOn: [] }],
+    }
+    const container = await openDetail(bare)
+    const row = container.querySelector('.dsh-pipeline-table tbody tr') as Element
+    expect(row.textContent).toContain('—')
+  })
+
+  it('adds the runtime column header', async () => {
+    const container = await openDetail(routed)
+    const headers = [...container.querySelectorAll('.dsh-pipeline-table thead th')].map(th => th.textContent)
+    expect(headers).toContain(en['runs.colRuntime'])
+  })
+})

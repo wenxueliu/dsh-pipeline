@@ -14,7 +14,7 @@ import type { Translate } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
-import type { IndexedRunView, RunStatus } from './wire.ts'
+import type { IndexedRunView, RunStatus, TaskConfigView } from './wire.ts'
 import { EmptyState, Notice, PageFrame, elapsed, progressOf, runStatusLabel, when } from './ui.tsx'
 
 /** Props of the runs tab. */
@@ -344,6 +344,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewP
               <tr>
                 <th scope="col">ID</th>
                 <th scope="col">{t('runs.colStatus')}</th>
+                <th scope="col">{t('runs.colRuntime')}</th>
                 <th scope="col">{t('dag.dependsOn')}</th>
                 <th scope="col">{t('task.output')}</th>
               </tr>
@@ -358,6 +359,12 @@ function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewP
                     </button>
                   </td>
                   <td><span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span></td>
+                  <td>
+                    <RuntimeCell
+                      config={detail.config?.[task.id]}
+                      fallback={{ provider: task.agent, model: task.model, agentPreset: task.agentPreset }}
+                    />
+                  </td>
                   <td>{task.dependsOn.length === 0 ? '—' : task.dependsOn.join(', ')}</td>
                   <td className="dsh-pipeline-cellText">
                     {task.error === undefined ? null : <span className="dsh-pipeline-error dsh-pipeline-errorCell">{task.error}</span>}
@@ -379,6 +386,34 @@ function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewP
           : <pre className="dsh-pipeline-pre">{params}</pre>}
       </section>
     </PageFrame>
+  )
+}
+
+/**
+ * The runtime a task actually ran with: the run's recorded resolution, or — for a
+ * row written before resolutions were recorded — whatever the catalog kept.
+ * @param props - the recorded config and the per-task fallback fields.
+ * @returns the provider and the knobs that were set, one per line.
+ */
+function RuntimeCell({ config, fallback }: {
+  config: TaskConfigView | undefined
+  fallback: { provider?: string | undefined; model?: string | undefined; agentPreset?: string | undefined }
+}) {
+  const provider = config?.provider ?? fallback.provider
+  const model = config?.model ?? fallback.model
+  const preset = config?.agentPreset ?? fallback.agentPreset
+  const extras = [
+    config?.reasoningEffort === undefined ? undefined : `effort=${config.reasoningEffort}`,
+    config?.maxTokens === undefined ? undefined : `maxTokens=${String(config.maxTokens)}`,
+  ].filter((value): value is string => value !== undefined)
+  if (provider === undefined) return <span className="dsh-pipeline-configUnset">—</span>
+  return (
+    <span className="dsh-pipeline-runtime">
+      <span className="dsh-pipeline-mono">{provider}</span>
+      {model === undefined ? null : <span className="dsh-pipeline-mono dsh-pipeline-runtimeModel">{model}</span>}
+      {preset === undefined ? null : <span className="dsh-pipeline-tag">{preset}</span>}
+      {extras.length === 0 ? null : <span className="dsh-pipeline-runtimeExtra">{extras.join(' · ')}</span>}
+    </span>
   )
 }
 

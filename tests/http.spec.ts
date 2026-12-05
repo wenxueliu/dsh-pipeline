@@ -98,9 +98,9 @@ describe('handleCatalogRequest', () => {
       .toEqual({ templates: [template] })
   })
 
-  it('serves one run with its template', async () => {
+  it('serves one run', async () => {
     expect(await handleCatalogRequest(service, get(`${RUNS_ROUTE}/${run.runId}`)).then(response => response.json()))
-      .toEqual({ run, template })
+      .toEqual({ run })
   })
 
   it('answers 404 for an unknown run', async () => {
