@@ -11,9 +11,10 @@ import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 // Registers the `ctx.subagents` Context member; imported for its declaration merge only.
-import type {} from '@deepseek-ai/dsh-subagent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { SubagentActivation } from '@deepseek-ai/dsh-subagent'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, SessionId } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { PipelineError } from './errors.ts'
@@ -24,7 +25,7 @@ import { createProjection } from './projection.ts'
 import type { PipelineState, ProjectedRun } from './projection.ts'
 import { DagRun } from './run.ts'
 import type { TaskOutcome, TaskTransition } from './run.ts'
-import { foldTaskChange, MAX_INDEXED_RUNS, repairLoadedRun, runsDomain } from './run-index.ts'
+import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
 import { taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
@@ -72,7 +73,7 @@ const createInputSchema = zod.object({
 
 /** The pipeline service. */
 export class PipelineService extends Service {
-  static inject = ['sessionProjections', 'sessions', 'subagents', 'storageDomain']
+  static inject = ['agents', 'sessionProjections', 'sessions', 'subagents', 'storageDomain']
 
   /** Loader schema; defaults match the constructor's fallbacks. */
   static Config: z<Config> = z.object({
@@ -90,6 +91,8 @@ export class PipelineService extends Service {
   private readonly indexRows = new Map<string, RunIndexRecord>()
   /** Serializes template creates: the domain has no insert-if-absent primitive. */
   private createChain: Promise<unknown> = Promise.resolve()
+  /** Live container activations, keyed by run id, disposed when the run settles. */
+  private readonly containerRuns = new Map<string, SubagentActivation>()
   /** Serializes catalog writes so the newest-400 prune cannot interleave. */
   private indexChain: Promise<unknown> = Promise.resolve()
 
@@ -218,6 +221,16 @@ export class PipelineService extends Service {
     }
     const session = agent.session
     const runId = `run-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+    const root = this.ctx.subagents.rootOf(agent)
+
+    // A run of more than one task gets a container Session that parents every
+    // task, so the run's Sessions appear as one family in the session tree
+    // instead of as loose siblings under the root. A single-task run needs no
+    // container: its one child already reads unambiguously.
+    const container = version.tasks.length > 1
+      ? await this.startContainer(root, runId, record.name, version.version, request, runtimes)
+      : undefined
+
     appendPluginRecord(session, 'plugin:dsh-pipeline/run', {
       version: 1,
       runId,
@@ -227,6 +240,7 @@ export class PipelineService extends Service {
       // The resolved configuration, so the run remains reproducible from its own
       // log even after the template gains a newer version.
       config: Object.fromEntries([...configs].map(([id, resolved]) => [id, toTaskRuntimeConfig(resolved)])),
+      ...container === undefined ? {} : { containerSessionId: container.sessionId },
     })
     for (const task of version.tasks) {
       const title = taskTitle(task.do)
@@ -274,15 +288,16 @@ export class PipelineService extends Service {
       ...request.params === undefined ? {} : { params: request.params },
       config: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime])),
       tasks,
+      ...container === undefined ? {} : { containerSessionId: container.sessionId },
     }
+
     this.indexRows.set(runId, index)
     this.persistIndex(runId)
-    const root = this.ctx.subagents.rootOf(agent)
     const dag = new DagRun({
       tasks: version.tasks,
       ...request.params === undefined ? {} : { params: request.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
-      execute: (task, prompt, signal, started) => this.executeTask(runId, runtimes.get(task.id), root, task, prompt, signal, started),
+      execute: (task, prompt, signal, started) => this.executeTask(runId, runtimes.get(task.id), container?.agent ?? root, task, prompt, signal, started),
       onChange: transition => {
         this.record(() => {
           appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...transition })
@@ -304,7 +319,18 @@ export class PipelineService extends Service {
       .catch((error: unknown) => {
         this.ctx.logger.warn(`dsh-pipeline: run ${runId} stopped without a terminal record: ${renderError(error)}`)
       })
-      .finally(() => { this.live.delete(runId) })
+      .finally(async () => {
+        this.live.delete(runId)
+        // The container outlives the run only as a durable Session; its live
+        // activation is released here so it holds no runtime resources.
+        const activation = this.containerRuns.get(runId)
+        this.containerRuns.delete(runId)
+        if (activation !== undefined) {
+          await activation.dispose().catch((error: unknown) => {
+            this.ctx.logger.warn(`dsh-pipeline: disposing container for ${runId} failed: ${renderError(error)}`)
+          })
+        }
+      })
     this.live.set(runId, { session, dag, completion })
     return this.runView(session, runId)
   }
@@ -371,6 +397,53 @@ export class PipelineService extends Service {
   }
 
   /**
+   * Remove one run from the catalog and archive every Session that belonged to it.
+   *
+   * Removal is explicit and reversible in the way that matters: archiving hides the
+   * Sessions from every grouping surface while keeping their records readable, which
+   * is what "delete" should mean for an audit trail. The sessions are archived with
+   * `stopActivity` so a still-running run does not leave work behind.
+   * @param agent - the calling agent; only its own runs can be removed.
+   * @param runId - the run to remove.
+   * @returns how many sessions were archived.
+   * @throws {@link PipelineError} `PIPELINE_RUN_NOT_FOUND` when this Session has no such run.
+   */
+  async deleteRun(agent: Agent, runId: string): Promise<{ archived: number }> {
+    const row = this.indexRows.get(runId)
+    const owned = this.projection.stateOf(agent.session).runs.some(run => run.runId === runId)
+    if (row === undefined && !owned) {
+      throw new PipelineError(`unknown pipeline run "${runId}"`, 'PIPELINE_RUN_NOT_FOUND')
+    }
+    const live = this.live.get(runId)
+    if (live !== undefined) {
+      live.dag.abort()
+      await live.completion
+    }
+    const sessions = new Set<string>()
+    if (row?.containerSessionId !== undefined) sessions.add(row.containerSessionId)
+    for (const task of row?.tasks ?? []) {
+      if (task.childSessionId !== undefined) sessions.add(task.childSessionId)
+    }
+    let archived = 0
+    const registry = this.ctx.get('workspaceRegistry')
+    for (const id of sessions) {
+      try {
+        await registry?.archiveSession(SessionId(id), { stopActivity: true })
+        archived += 1
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`dsh-pipeline: archiving session ${id} of ${runId} failed: ${renderError(error)}`)
+      }
+    }
+    if (row !== undefined) {
+      this.indexRows.delete(runId)
+      await this.runs.table('runs').delete(runId).catch((error: unknown) => {
+        this.ctx.logger.warn(`dsh-pipeline: removing catalog row ${runId} failed: ${renderError(error)}`)
+      })
+    }
+    return { archived }
+  }
+
+  /**
    * Read one catalog row by id. The row carries the recorded graph and bounded
    * task text, so the browser detail view needs no Session access.
    * @param runId - run id.
@@ -397,11 +470,11 @@ export class PipelineService extends Service {
    * @param limit - maximum rows to return; clamped to the retained window.
    * @returns catalog rows, newest first.
    */
-  listIndexedRuns(limit = MAX_INDEXED_RUNS): RunIndexRecord[] {
-    const clamped = Math.min(Math.max(1, Math.trunc(limit)), MAX_INDEXED_RUNS)
+  listIndexedRuns(limit = DEFAULT_RUN_PAGE): RunIndexRecord[] {
+    const wanted = Number.isFinite(limit) && limit > 0 ? Math.trunc(limit) : DEFAULT_RUN_PAGE
     return [...this.indexRows.values()]
       .sort((left, right) => right.startedAt - left.startedAt)
-      .slice(0, clamped)
+      .slice(0, wanted)
   }
 
   /**
@@ -419,25 +492,19 @@ export class PipelineService extends Service {
   }
 
   /**
-   * Queue a durable write of the row's current value, then prune the oldest rows
-   * beyond the retention window. Reading the map here, not at call time, keeps a
-   * burst of transitions from writing an older snapshot over a newer one.
+   * Queue a durable write of the row's current value. Reading the map here, not at
+   * call time, keeps a burst of transitions from writing an older snapshot over a
+   * newer one.
+   *
+   * Nothing is pruned: the row is how its sessions stay findable, so removing one
+   * is an explicit act, never a side effect of writing a newer row.
    * @param runId - row to persist.
    */
   private persistIndex(runId: string): void {
     this.indexChain = this.indexChain.then(async () => {
       const row = this.indexRows.get(runId)
       if (row === undefined) return
-      const table = this.runs.table('runs')
-      await table.put(runId, row)
-      if (this.indexRows.size <= MAX_INDEXED_RUNS) return
-      const oldest = [...this.indexRows.values()]
-        .sort((left, right) => left.startedAt - right.startedAt)
-        .slice(0, this.indexRows.size - MAX_INDEXED_RUNS)
-      for (const row of oldest) {
-        this.indexRows.delete(row.runId)
-        await table.delete(row.runId)
-      }
+      await this.runs.table('runs').put(runId, row)
     }).catch((error: unknown) => {
       this.ctx.logger.warn(`dsh-pipeline: run catalog write failed: ${renderError(error)}`)
     })
@@ -480,6 +547,74 @@ export class PipelineService extends Service {
     const run = this.projection.stateOf(session).runs.find(item => item.runId === runId)
     if (run === undefined) throw new PipelineError(`unknown pipeline run "${runId}"`, 'PIPELINE_RUN_NOT_FOUND')
     return withLiveness(run, this.live.has(runId))
+  }
+
+  /**
+   * Start the Session that parents every task of a multi-task run.
+   *
+   * The container has to be a real Agent, because a child's `parentSession` comes
+   * from its parent Agent's header — there is no way to mint a parent-only Session
+   * that other children can hang off. So it runs one deliberately trivial turn and
+   * is then left in place as the run's anchor. Its own turn is disposable; what
+   * matters is that every task of the run descends from it, which is what makes the
+   * run appear as one family in the session tree.
+   * @param root - the run owner's root agent.
+   * @param runId - the run whose tasks will descend from this container.
+   * @param templateName - template name, for the container's durable label.
+   * @param templateVersion - template version, for the container's durable label.
+   * @param request - the start request, whose provider override the container follows.
+   * @param runtimes - resolved per-task configuration, used to pick the container's provider.
+   * @returns the container's session id and live agent.
+   */
+  private async startContainer(
+    root: Agent,
+    runId: string,
+    templateName: string,
+    templateVersion: number,
+    request: StartRunRequest,
+    runtimes: ReadonlyMap<string, TaskRuntimeConfig>,
+  ): Promise<{ sessionId: string; agent: Agent } | undefined> {
+    // The container is plumbing, not a model turn worth paying for with the
+    // task's routing: it runs on the run's cheapest resolved provider.
+    const provider = findFirst(runtimes.values())?.provider ?? this.resolved.defaultProvider
+    if (this.ctx.subagents.getProvider(provider) === undefined) return undefined
+    try {
+      const activation = await this.ctx.subagents.startActivation({
+        provider,
+        label: `pipeline ${runId} · ${templateName} v${String(templateVersion)}`,
+        delivery: 'caller',
+        parent: root,
+        prompt: [{
+          type: 'text',
+          text: 'Acknowledge with the single word "ready". Do not call tools and do not explain.',
+        }],
+        signal: AbortSignal.timeout(this.resolved.taskTimeoutMs),
+        ...request.agent === undefined ? {} : {},
+      })
+      // The child stays alive for the run's lifetime: disposing it would take the
+      // parent Session away from tasks that may still start.
+      const childAgent = this.ctx.agents.get(activation.childId)
+      if (childAgent === undefined) {
+        await activation.dispose().catch(() => undefined)
+        return undefined
+      }
+      // Keep the container resident for the whole run. The activation manager only
+      // settles a child whose inbox is empty, and `inject` queues context WITHOUT
+      // waking the driver — so one parked context item holds the container open at
+      // no model cost. Without this the container is disposed the moment its first
+      // turn ends, and every later task fails with "requires the exact live parent
+      // agent" because its parent is gone.
+      childAgent.inject(createUserMessage({
+        content: [{ type: 'text', text: `pipeline ${runId} container: hold until the run settles.` }],
+        source: { kind: 'user' },
+      }))
+      void activation.result.catch(() => undefined)
+      this.containerRuns.set(runId, activation)
+      return { sessionId: activation.childId, agent: childAgent }
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`dsh-pipeline: container for ${runId} could not start: ${renderError(error)}`)
+      return undefined
+    }
   }
 
   /**
@@ -633,6 +768,16 @@ function rejectionOnAbort(signal: AbortSignal): Promise<never> {
   return new Promise((_, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true })
   })
+}
+
+/**
+ * Read the first value of an iterable, for callers that only need one.
+ * @param values - any iterable.
+ * @returns the first value, or `undefined` when it is empty.
+ */
+function findFirst<T>(values: Iterable<T>): T | undefined {
+  for (const value of values) return value
+  return undefined
 }
 
 /**

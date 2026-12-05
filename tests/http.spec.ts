@@ -144,3 +144,18 @@ describe('handleCatalogRequest', () => {
     expect((await handleCatalogRequest(service, get(RUNS_ROUTE, 'HEAD'))).status).toBe(200)
   })
 })
+
+describe('run detail carries the container', () => {
+  it('serves the container session a multi-task run recorded', async () => {
+    const withContainer = { ...run, containerSessionId: 'session-container' }
+    const { service: scoped } = harness({ getIndexedRun: ((id: string) => id === run.runId ? withContainer : undefined) as never })
+    const body = await handleCatalogRequest(scoped, get(`${RUNS_ROUTE}/${run.runId}`)).then(response => response.json()) as { run: { containerSessionId?: string } }
+    expect(body.run.containerSessionId).toBe('session-container')
+  })
+
+  it('omits it for a single-task run', async () => {
+    const body = await handleCatalogRequest(harness().service, get(`${RUNS_ROUTE}/${run.runId}`))
+      .then(response => response.json()) as { run: { containerSessionId?: string } }
+    expect(body.run.containerSessionId).toBeUndefined()
+  })
+})

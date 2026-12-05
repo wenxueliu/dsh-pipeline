@@ -58,6 +58,7 @@ Templates are not stored in a Session; they live in the **host-level** storage d
 So:
 
 - **Templates are reused across Sessions and projects.** A pipeline created in Session A runs from Session B by asking for it there — no need to recreate it.
+- **A run's Sessions form one family.** A run of more than one task gets a container Session that parents every task, so it appears in the session tree as one expandable entry (`pipeline run-xxx · template vN`) with the tasks underneath. A single-task run skips the container: one child under the root already reads unambiguously.
 - **Runs belong to their Session, but the catalog is host-wide.** Only the owning Session's header and sidebar panel show a run's live progress through the projection, and `listRuns` never sees another Session's runs. The **Pipelines page** lists runs from every Session, read from a derived host catalog, so you can find work started anywhere. To run the same template elsewhere, `start` it again from that Session.
 - To see what exists, ask the agent to list the templates; it calls `pipeline_template` with `action: "list"`.
 - To change a pipeline, do not create a new one: `create` again with the same `template_id` to append a version. Earlier versions stay intact and a run can pin `template_version`.
@@ -281,11 +282,13 @@ Both stores live under `$DSH_HOME/storages/`:
 ~/.dsh/storages/dsh_pipeline_runs.json      # cross-Session run catalog, newest 400
 ```
 
-**The catalog is derived, not the source of truth**: a run's full detail stays in the owning Session's log, while the catalog holds identity, status, the recorded graph (each task's `depends_on`, provider), and each task's output or error, clamped to 8 000 characters per task. So:
+Nothing prunes it: a row is how its Sessions stay findable, so removing one is always an explicit act.
+
+The catalog is derived, not the source of truth**: a run's full detail stays in the owning Session's log, while the catalog holds identity, status, the recorded graph (each task's `depends_on`, provider), and each task's output or error, clamped to 8 000 characters per task. So:
 
 - Deleting `dsh_pipeline_runs.json` loses the catalog but no run's real record; the Session log still holds it.
 - On startup, rows a previous process left `running` are marked `aborted` with their unfinished tasks `skipped`, because no scheduler in this process can take them over.
-- The catalog is bounded to the newest 400 runs; older rows are pruned on write.
+- The catalog keeps every run until one is deleted; `pipeline_run` with `action: "delete"` (or the page) removes a run and **archives** its container and task Sessions, so they leave the session list while their records stay readable. Archiving is DSH's own mechanism: records are never destroyed, and an archived Session can be unarchived from the app.
 - Each task's text is clamped on write, so one runaway output cannot grow the catalog without limit.
 
 ### Three implementation constraints in the catalog writes

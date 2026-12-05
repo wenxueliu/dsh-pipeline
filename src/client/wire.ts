@@ -139,6 +139,8 @@ export interface IndexedRunView {
   params?: unknown
   /** Resolved per-task configuration, keyed by task id; absent in older rows. */
   config?: Record<string, TaskConfigView>
+  /** The Session parenting every task, for a run of more than one task. */
+  containerSessionId?: string
   tasks: IndexedTaskView[]
 }
 
@@ -287,6 +289,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
   const templateName = text(value.templateName)
   const endedAt = count(value.endedAt)
   const config = readTaskConfigMap(value.config)
+  const containerSessionId = text(value.containerSessionId)
   return {
     runId,
     sessionId,
@@ -298,6 +301,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
     ...endedAt === undefined ? {} : { endedAt },
     ...value.params === undefined ? {} : { params: value.params },
     ...config === undefined ? {} : { config },
+    ...containerSessionId === undefined ? {} : { containerSessionId },
     tasks,
   }
 }

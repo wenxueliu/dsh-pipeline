@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { foldTaskChange, MAX_INDEXED_RUNS, repairLoadedRun, runIndexSchema } from '../src/run-index.ts'
+import * as runIndexModule from '../src/run-index.ts'
+import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runIndexSchema, runsDomain } from '../src/run-index.ts'
 import { readRunCatalog } from '../src/client/wire.ts'
 
 const run = (runId: string, overrides: Record<string, unknown> = {}) => ({
@@ -28,9 +29,12 @@ describe('runIndexSchema', () => {
     expect(runIndexSchema.safeParse(run('run-1', { tasks: [{ id: 'a', status: 'exploded' }] })).success).toBe(false)
   })
 
-  it('retains a bounded window', () => {
-    expect(MAX_INDEXED_RUNS).toBeGreaterThan(0)
-    expect(Number.isSafeInteger(MAX_INDEXED_RUNS)).toBe(true)
+  it('offers a page size without imposing a retention cap', () => {
+    // The page default bounds one answer, not the catalog: a row is what keeps its
+    // sessions findable, so nothing evicts it implicitly.
+    expect(DEFAULT_RUN_PAGE).toBeGreaterThan(0)
+    expect(Number.isSafeInteger(DEFAULT_RUN_PAGE)).toBe(true)
+    expect('MAX_INDEXED_RUNS' in runIndexModule).toBe(false)
   })
 })
 
@@ -157,3 +161,20 @@ describe('task timing and child session in the catalog', () => {
     expect(legacy.tasks[0]?.childSessionId).toBeUndefined()
   })
 })
+
+describe('container session in the catalog', () => {
+  it('carries the container session when the run has one', () => {
+    const row = runIndexSchema.parse(run('run-1', { containerSessionId: 'session-c' }))
+    expect(row.containerSessionId).toBe('session-c')
+  })
+
+  it('reads a row written before containers existed', () => {
+    expect(runIndexSchema.parse(run('run-1')).containerSessionId).toBeUndefined()
+  })
+
+  it('accepts a v4 row through the compatible window', () => {
+    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4])
+    expect(runsDomain.version).toBe(5)
+  })
+})
+

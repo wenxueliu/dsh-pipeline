@@ -148,15 +148,16 @@ export function apply(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'pipeline_run',
     description: [
-      'Start, inspect, list, or abort pipeline runs of a template created by pipeline_template.',
+      'Start, inspect, list, abort, or delete pipeline runs of a template created by pipeline_template.',
       'start returns immediately with the run id; the tasks keep executing in the background.',
       'Poll with action "get" until status is succeeded, failed, aborted, or interrupted, then read each task output from the same result. There is no completion notification, so report progress to the user between polls instead of waiting silently.',
       'Example: pipeline_run { "action": "start", "template_id": "tech-article", "params": { "topic": "cooling" } }, then pipeline_run { "action": "get", "run_id": "<run id>" } until it settles.',
       'A run belongs to this session; other sessions cannot see it. "interrupted" means the process restarted before it finished: abort it, then start a new run.',
+      'delete removes a run from the host catalog and archives its container and task Sessions, so they leave the session list while their records stay readable. Use it when the user asks to clear a run; it is not reversible from here, but the records are not destroyed.',
     ].join(' '),
     parameters: {
-      action: { type: 'string', required: true, enum: ['start', 'get', 'list', 'abort'], description: 'Operation to perform.' },
-      run_id: { type: 'string', description: 'Run id: required for get and abort.' },
+      action: { type: 'string', required: true, enum: ['start', 'get', 'list', 'abort', 'delete'], description: 'Operation to perform.' },
+      run_id: { type: 'string', description: 'Run id: required for get, abort, and delete.' },
       template_id: { type: 'string', description: 'Template to run, required for start.' },
       template_version: { type: 'integer', description: 'Template version to run; defaults to the current version.' },
       params: { type: 'json', description: 'Run parameters passed to every task as input.params.' },
@@ -181,6 +182,10 @@ export function apply(ctx: Context): void {
         })
       }
       if (args.run_id === undefined) throw new ToolArgsError([`run_id is required for action "${args.action}"`])
+      if (args.action === 'delete') {
+        const result = await ctx.pipelines.deleteRun(caller, args.run_id)
+        return asJson({ deleted: args.run_id, archived: result.archived })
+      }
       if (args.action === 'abort') {
         await ctx.pipelines.abortRun(caller, args.run_id)
         return asJson({ run: ctx.pipelines.getRun(caller, args.run_id) })

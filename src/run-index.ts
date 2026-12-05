@@ -68,6 +68,12 @@ export const runIndexSchema = z.object({
   params: z.json().optional(),
   /** Resolved per-task configuration; absent in rows written before v3. */
   config: z.record(z.string(), indexedTaskConfigSchema).optional(),
+  /**
+   * The Session that parents every task of this run, when the run has more than
+   * one task. Absent for a single-task run, whose task hangs off the caller's
+   * Session directly, and for rows written before containers existed.
+   */
+  containerSessionId: z.string().min(1).optional(),
   tasks: z.array(indexedTaskSchema),
 }).strict()
 
@@ -79,15 +85,19 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 4,
-  // v1 rows lack the graph fields, v2 rows lack the resolved config, and v3 rows
-  // lack per-task timing; the schema declares all of them optional.
-  compatibleVersions: [1, 2, 3],
+  version: 5,
+  // v1 rows lack the graph fields, v2 the resolved config, v3 per-task timing,
+  // and v4 the container session; the schema declares all of them optional.
+  compatibleVersions: [1, 2, 3, 4],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
-/** Newest runs retained in the catalog; older rows are pruned on write. */
-export const MAX_INDEXED_RUNS = 400
+/**
+ * Upper bound handed to a caller that asks for "a page of runs" without naming a
+ * size. The catalog itself no longer prunes: a run row is what makes its sessions
+ * findable, so rows live until someone removes them.
+ */
+export const DEFAULT_RUN_PAGE = 400
 
 /** One task state change, as the scheduler reports it. */
 export interface IndexTaskChange {

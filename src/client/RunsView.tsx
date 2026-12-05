@@ -381,6 +381,21 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate }: 
             </button>
           </dd>
         </div>
+        {detail.containerSessionId === undefined ? null : (
+          <div>
+            <dt>{t('runs.container')}</dt>
+            <dd>
+              <button
+                type="button"
+                className="dsh-pipeline-link dsh-pipeline-linkInline dsh-pipeline-mono"
+                title={t('runs.containerHint')}
+                onClick={() => { openSession(detail.containerSessionId as string) }}
+              >
+                {t('runs.containerOpen')}
+              </button>
+            </dd>
+          </div>
+        )}
         <div>
           <dt>{t('runs.session')}</dt>
           <dd className="dsh-pipeline-mono dsh-pipeline-ellipsis" title={detail.sessionId}>{detail.sessionId}</dd>

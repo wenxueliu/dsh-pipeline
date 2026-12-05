@@ -17,7 +17,7 @@ import type { Context } from '@deepseek-ai/cordis'
 // Registers the `ctx.webServer` Context member; imported for its declaration merge only.
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { PipelineService } from './index.ts'
-import { MAX_INDEXED_RUNS } from './run-index.ts'
+import { DEFAULT_RUN_PAGE } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
 import type { TemplateView } from './types.ts'
 
@@ -120,7 +120,7 @@ export async function handleCatalogRequest(pipelines: PipelineService, request: 
 
   if (collection === 'runs') {
     if (id === undefined) {
-      return json({ runs: pipelines.listIndexedRuns(limitOf(url, MAX_INDEXED_RUNS)) } satisfies RunsPayload)
+      return json({ runs: pipelines.listIndexedRuns(limitOf(url, DEFAULT_RUN_PAGE)) } satisfies RunsPayload)
     }
     const run = pipelines.getIndexedRun(id)
     if (run === undefined) return json({ error: `unknown pipeline run "${id}"` }, 404)
@@ -137,7 +137,7 @@ export async function handleCatalogRequest(pipelines: PipelineService, request: 
     if (template === undefined) return json({ error: `unknown pipeline template "${id}"` }, 404)
     return json({
       template,
-      runs: pipelines.listIndexedRuns(MAX_INDEXED_RUNS).filter(run => run.templateId === id),
+      runs: pipelines.listIndexedRuns(DEFAULT_RUN_PAGE).filter(run => run.templateId === id),
       // The effective-config view needs the bottom layer of the cascade.
       defaults: { defaultProvider: pipelines.runtimeDefaults().defaultProvider },
     } satisfies TemplateDetailPayload)
