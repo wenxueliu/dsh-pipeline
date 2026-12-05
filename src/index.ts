@@ -27,14 +27,18 @@ import { DagRun } from './run.ts'
 import type { TaskOutcome, TaskTransition } from './run.ts'
 import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
-import { taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
+import { buildTemplateRecord, issueMessages, latestVersionAt, matchesFilter, taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
+import { outputWarning, parallelWarning, renderDraftMarkdown } from './preview.ts'
+import type { DraftTarget, StagedPreview, TemplateDraft, TemplateInspection } from './preview.ts'
 import type {
   CreateTemplateInput,
   RunStatus,
   RunView,
   StartRunRequest,
+  TaskDefaultsView,
   TaskDefinition,
+  TemplateFilter,
   TemplateView,
 } from './types.ts'
 
@@ -95,6 +99,12 @@ export class PipelineService extends Service {
   private readonly containerRuns = new Map<string, SubagentActivation>()
   /** Serializes catalog writes so the newest-400 prune cannot interleave. */
   private indexChain: Promise<unknown> = Promise.resolve()
+  /**
+   * The draft each Session's blocking confirmation is showing, keyed by Session.
+   * A create that blocks on approval holds at most one, so this is a handoff
+   * between the tool and the browser, never durable state.
+   */
+  private readonly staged = new Map<string, StagedPreview>()
 
   /**
    * @param ctx - owning plugin context.
@@ -131,6 +141,62 @@ export class PipelineService extends Service {
   }
 
   /**
+   * Check a proposed template without writing it.
+   *
+   * This is the conversational authoring loop's workhorse: it answers every
+   * problem at once, resolves each task's runtime against the live provider
+   * registry, and renders the summary the confirmation card shows. Nothing here
+   * touches storage, so a draft can be revised as many times as the conversation
+   * needs without leaving a catalog entry behind.
+   * @param input - the proposed template identity and task graph.
+   * @returns the violations, warnings, normalized draft, and rendered summary.
+   */
+  inspectTemplate(input: CreateTemplateInput): TemplateInspection {
+    const shape = createInputSchema.safeParse(input)
+    // A shape failure leaves nothing trustworthy to check the graph against.
+    if (!shape.success) return { violations: issueMessages('template', shape.error.issues), warnings: [], markdown: '' }
+    const parsed = shape.data
+    const table = this.domain.table('templates')
+    const existing = parsed.templateId === undefined ? undefined : table.get(parsed.templateId)
+    const target = targetOf(parsed.templateId, existing)
+    const draft: TemplateDraft = {
+      name: parsed.name,
+      ...parsed.description === undefined ? {} : { description: parsed.description },
+      tasks: parsed.tasks,
+      ...parsed.defaults === undefined ? {} : { defaults: parsed.defaults },
+      ...parsed.templateId === undefined ? {} : { templateId: parsed.templateId },
+    }
+    const violations = validateTemplate(parsed.tasks)
+    if (parsed.templateId !== undefined && existing === undefined) {
+      violations.push(`template_id: unknown pipeline template "${parsed.templateId}"; omit template_id to create a new one, or pass an id from action "list"`)
+    }
+    if (existing?.archived === true) {
+      violations.push(`template_id: "${existing.id}" is archived; unarchive it before appending a version`)
+    }
+    // Provider capability is checked here, not only when a run starts: a template
+    // the host cannot honour should never reach the catalog in the first place.
+    for (const task of parsed.tasks) violations.push(...this.inspectTaskConfig(task, parsed.defaults))
+    if (violations.length > 0) return { violations, warnings: [], target, markdown: renderDraftMarkdown(draft, target) }
+    const warnings = [parallelWarning(parsed.tasks), outputWarning(parsed.tasks)]
+      .filter((warning): warning is string => warning !== undefined)
+    return { violations, warnings, draft, target, markdown: renderDraftMarkdown(draft, target, warnings) }
+  }
+
+  /**
+   * Resolve one task's runtime and report what the host cannot honour.
+   * @param task - the authored task.
+   * @param defaults - the version's defaults, if any.
+   * @returns path-qualified capability violations; empty when the task is runnable.
+   */
+  private inspectTaskConfig(task: TaskDefinition, defaults: TaskDefaultsView | undefined): string[] {
+    const resolved = toTaskRuntimeConfig(resolveTaskConfig(task, {
+      defaultProvider: this.resolved.defaultProvider,
+      ...defaults === undefined ? {} : { defaults },
+    }))
+    return this.providerProblems(resolved).map(problem => `task "${task.id}": ${problem}`)
+  }
+
+  /**
    * Create a template, or append a version when `templateId` is set.
    * @param input - template identity and the task graph.
    * @returns the committed template.
@@ -141,40 +207,131 @@ export class PipelineService extends Service {
     return this.serialize(async () => {
       const parsed = createInputSchema.safeParse(input)
       if (!parsed.success) {
-        throw new PipelineError(parsed.error.issues.map(issue => issue.message).join('; '), 'PIPELINE_TEMPLATE_INVALID', { cause: parsed.error })
+        const violations = issueMessages('template', parsed.error.issues)
+        throw new PipelineError(violations.join('; '), 'PIPELINE_TEMPLATE_INVALID', { cause: parsed.error, violations })
       }
-      const violation = validateTemplate(parsed.data.tasks)
-      if (violation !== undefined) throw new PipelineError(violation, 'PIPELINE_TEMPLATE_INVALID')
+      const violations = validateTemplate(parsed.data.tasks)
+      if (violations.length > 0) {
+        throw new PipelineError(violations.join('; '), 'PIPELINE_TEMPLATE_INVALID', { violations })
+      }
       const table = this.domain.table('templates')
       const existing = parsed.data.templateId === undefined ? undefined : table.get(parsed.data.templateId)
       if (parsed.data.templateId !== undefined && existing === undefined) {
         throw new PipelineError(`unknown pipeline template "${parsed.data.templateId}"`, 'PIPELINE_TEMPLATE_NOT_FOUND')
       }
-      const version = existing === undefined ? 1 : existing.currentVersion + 1
-      const record: TemplateRecord = {
-        id: existing?.id ?? `tpl-${randomUUID().replaceAll('-', '').slice(0, 12)}`,
-        name: parsed.data.name,
-        ...parsed.data.description === undefined ? {} : { description: parsed.data.description },
-        versions: [...(existing?.versions ?? []), {
-          version,
-          tasks: parsed.data.tasks,
-          createdAt: Date.now(),
-          ...parsed.data.defaults === undefined ? {} : { defaults: parsed.data.defaults },
-        }],
-        currentVersion: version,
+      // An archived template is out of the working set entirely: appending a
+      // version would create one no run could start. Unarchive first.
+      if (existing?.archived === true) {
+        throw new PipelineError(
+          `pipeline template "${existing.id}" is archived; unarchive it with pipeline_template action "unarchive" before appending a version`,
+          'PIPELINE_TEMPLATE_ARCHIVED',
+        )
       }
+      // Refuse a template no run could start. The same check runs at run start,
+      // but a catalog entry that can never execute is worse than a rejected create.
+      const capability = parsed.data.tasks.flatMap(task => this.inspectTaskConfig(task, parsed.data.defaults))
+      if (capability.length > 0) {
+        throw new PipelineError(capability.join('; '), 'PIPELINE_PROVIDER_UNAVAILABLE', { violations: capability })
+      }
+      const record = buildTemplateRecord(
+        existing,
+        parsed.data,
+        `tpl-${randomUUID().replaceAll('-', '').slice(0, 12)}`,
+        Date.now(),
+      )
       await table.put(record.id, record)
       return templateView(record)
     })
   }
 
   /**
-   * @returns every template in the catalog.
+   * @param filter - which templates to return; omitted lists the whole catalog.
+   * @returns the matching templates, newest change first.
    */
-  listTemplates(): TemplateView[] {
-    const views: TemplateView[] = []
-    for (const record of this.domain.table('templates').entries()) views.push(templateView(record[1]))
-    return views
+  listTemplates(filter: TemplateFilter = {}): TemplateView[] {
+    const views: (TemplateView & { updatedAt: number })[] = []
+    for (const [, record] of this.domain.table('templates').entries()) {
+      if (!matchesFilter(record, filter)) continue
+      views.push({ ...templateView(record), updatedAt: record.updatedAt ?? latestVersionAt(record) })
+    }
+    // Recency is the useful default order: a template just edited or appended is
+    // the one the user is thinking about.
+    views.sort((left, right) => right.updatedAt - left.updatedAt)
+    return views.map(({ updatedAt: _updatedAt, ...view }) => view)
+  }
+
+  /**
+   * Retire a template from the catalog without destroying it.
+   *
+   * Archiving replaces deletion: a recorded run names its template, so a removed
+   * row would leave that reference dangling. An archived template keeps every
+   * version and its history, refuses new runs, and can be unarchived.
+   * @param id - the template to archive.
+   * @returns the archived template with `archived: true`.
+   * @throws {@link PipelineError} `PIPELINE_TEMPLATE_NOT_FOUND` when the id is unknown.
+   */
+  async archiveTemplate(id: string): Promise<TemplateView> {
+    return this.setArchived(id, true)
+  }
+
+  /**
+   * Return an archived template to the working set.
+   * @param id - the template to restore.
+   * @returns the restored template with `archived: false`.
+   * @throws {@link PipelineError} `PIPELINE_TEMPLATE_NOT_FOUND` when the id is unknown.
+   */
+  async unarchiveTemplate(id: string): Promise<TemplateView> {
+    return this.setArchived(id, false)
+  }
+
+  /**
+   * Rename a template or change its description.
+   *
+   * Metadata only: the task graph is immutable per version, so changing it is
+   * always an append. Editing the name in place keeps the id and every run's
+   * reference intact, which a delete-and-recreate would not.
+   * @param id - the template to edit.
+   * @param patch - the fields to change; `undefined` leaves a field as it is.
+   * @returns the updated template.
+   * @throws {@link PipelineError} `PIPELINE_TEMPLATE_NOT_FOUND` when the id is unknown.
+   */
+  async updateTemplate(id: string, patch: { name?: string | undefined; description?: string | undefined }): Promise<TemplateView> {
+    return this.serialize(async () => {
+      const table = this.domain.table('templates')
+      const existing = table.get(id)
+      if (existing === undefined) throw new PipelineError(`unknown pipeline template "${id}"`, 'PIPELINE_TEMPLATE_NOT_FOUND')
+      if (patch.name === undefined && patch.description === undefined) return templateView(existing)
+      const name = patch.name === undefined ? existing.name : patch.name.trim()
+      if (name === '') throw new PipelineError('a template name cannot be blank', 'PIPELINE_TEMPLATE_INVALID', { violations: ['name: a template name cannot be blank'] })
+      const record: TemplateRecord = {
+        ...existing,
+        name,
+        ...patch.description === undefined
+          ? existing.description === undefined ? {} : { description: existing.description }
+          : { description: patch.description },
+        updatedAt: Date.now(),
+      }
+      await table.put(id, record)
+      return templateView(record)
+    })
+  }
+
+  /**
+   * Write the lifecycle flag and stamp the change.
+   * @param id - the template to change.
+   * @param archived - the value to store.
+   * @returns the updated template.
+   * @throws {@link PipelineError} `PIPELINE_TEMPLATE_NOT_FOUND` when the id is unknown.
+   */
+  private setArchived(id: string, archived: boolean): Promise<TemplateView> {
+    return this.serialize(async () => {
+      const table = this.domain.table('templates')
+      const existing = table.get(id)
+      if (existing === undefined) throw new PipelineError(`unknown pipeline template "${id}"`, 'PIPELINE_TEMPLATE_NOT_FOUND')
+      const record: TemplateRecord = { ...existing, archived, updatedAt: Date.now() }
+      await table.put(id, record)
+      return templateView(record)
+    })
   }
 
   /**
@@ -198,6 +355,14 @@ export class PipelineService extends Service {
   async startRun(agent: Agent, request: StartRunRequest): Promise<RunView> {
     const record = this.domain.table('templates').get(request.templateId)
     if (record === undefined) throw new PipelineError(`unknown pipeline template "${request.templateId}"`, 'PIPELINE_TEMPLATE_NOT_FOUND')
+    // An archived template is retired from the working set; starting it is
+    // exactly what archiving promises not to happen until it is restored.
+    if (record.archived === true) {
+      throw new PipelineError(
+        `pipeline template "${record.id}" is archived; unarchive it with pipeline_template action "unarchive" before starting a run`,
+        'PIPELINE_TEMPLATE_ARCHIVED',
+      )
+    }
     const versionNumber = request.templateVersion ?? record.currentVersion
     const version = record.versions.find(item => item.version === versionNumber)
     if (version === undefined) {
@@ -344,6 +509,46 @@ export class PipelineService extends Service {
    */
   getRun(agent: Agent, runId: string): RunView {
     return this.runView(agent.session, runId)
+  }
+
+  /**
+   * Stage the draft a pending confirmation is showing, so the browser can draw it.
+   *
+   * A create blocks on the user's approval, so exactly one draft per Session is
+   * ever waiting. Keeping it in memory rather than storage matches its lifetime:
+   * an approval commits the template, a decline drops the draft, and a process
+   * restart leaves no half-approved work behind.
+   * @param sessionId - the Session whose confirmation shows this draft.
+   * @param draft - the normalized draft under review.
+   * @param target - where the draft would land.
+   * @returns the staged preview's identity.
+   */
+  stagePreview(sessionId: string, draft: TemplateDraft, target: DraftTarget): StagedPreview {
+    const preview: StagedPreview = {
+      previewId: `prev-${randomUUID().replaceAll('-', '').slice(0, 12)}`,
+      stagedAt: Date.now(),
+      draft,
+      target,
+    }
+    this.staged.set(sessionId, preview)
+    return preview
+  }
+
+  /**
+   * Drop a Session's staged draft once its confirmation settled.
+   * @param sessionId - the Session to clear.
+   */
+  clearPreview(sessionId: string): void {
+    this.staged.delete(sessionId)
+  }
+
+  /**
+   * Read the draft a Session's confirmation is showing.
+   * @param sessionId - the Session to read.
+   * @returns the staged preview, or `undefined` when nothing is under review.
+   */
+  getStagedPreview(sessionId: string): StagedPreview | undefined {
+    return this.staged.get(sessionId)
   }
 
   /**
@@ -618,6 +823,30 @@ export class PipelineService extends Service {
   }
 
   /**
+   * Report what the host cannot honour about one resolved task configuration.
+   *
+   * Split out of {@link assertProviderSupports} so authoring can run the same
+   * check without throwing: a preview lists the problems, a run start refuses.
+   * @param runtime - the resolved configuration.
+   * @returns what is unavailable; empty when a child could start with it.
+   */
+  private providerProblems(runtime: TaskRuntimeConfig): string[] {
+    const problems: string[] = []
+    const provider = this.ctx.subagents.getProvider(runtime.provider)
+    if (provider === undefined) {
+      return [`no subagent provider "${runtime.provider}" is registered on this host`]
+    }
+    const overrides = runtime.model !== undefined || runtime.reasoningEffort !== undefined || runtime.maxTokens !== undefined
+    if (overrides && !provider.capabilities.agentOptions) {
+      problems.push(`subagent provider "${runtime.provider}" cannot override provider options (model, reasoning effort, max tokens)`)
+    }
+    if (runtime.agentPreset !== undefined && !provider.capabilities.agentPreset) {
+      problems.push(`subagent provider "${runtime.provider}" cannot select an agent preset`)
+    }
+    return problems
+  }
+
+  /**
    * Reject a task whose provider cannot honour its resolved configuration, before
    * any child starts.
    * @param runtime - the resolved configuration.
@@ -626,26 +855,13 @@ export class PipelineService extends Service {
    *   `PIPELINE_CAPABILITY_UNAVAILABLE`.
    */
   private assertProviderSupports(runtime: TaskRuntimeConfig, taskId: string): void {
-    const provider = this.ctx.subagents.getProvider(runtime.provider)
-    if (provider === undefined) {
-      throw new PipelineError(
-        `no subagent provider "${runtime.provider}" is registered for task "${taskId}"`,
-        'PIPELINE_PROVIDER_UNAVAILABLE',
-      )
-    }
-    const overrides = runtime.model !== undefined || runtime.reasoningEffort !== undefined || runtime.maxTokens !== undefined
-    if (overrides && !provider.capabilities.agentOptions) {
-      throw new PipelineError(
-        `subagent provider "${runtime.provider}" cannot override provider options for task "${taskId}"`,
-        'PIPELINE_CAPABILITY_UNAVAILABLE',
-      )
-    }
-    if (runtime.agentPreset !== undefined && !provider.capabilities.agentPreset) {
-      throw new PipelineError(
-        `subagent provider "${runtime.provider}" cannot select an agent preset for task "${taskId}"`,
-        'PIPELINE_CAPABILITY_UNAVAILABLE',
-      )
-    }
+    const problems = this.providerProblems(runtime)
+    const first = problems[0]
+    if (first === undefined) return
+    throw new PipelineError(
+      `task "${taskId}": ${first}`,
+      first.startsWith('no subagent provider') ? 'PIPELINE_PROVIDER_UNAVAILABLE' : 'PIPELINE_CAPABILITY_UNAVAILABLE',
+    )
   }
 
   private async executeTask(
@@ -725,12 +941,28 @@ export class PipelineService extends Service {
   }
 }
 
+/**
+ * Where a draft would land.
+ *
+ * A new template always becomes v1; an append becomes the next number. The
+ * current version is named so the card can say which version it displaces as
+ * the default for new runs.
+ * @param templateId - the append target, absent for a new template.
+ * @param existing - the stored row, absent for a new template.
+ * @returns the target the preview header and the confirmation card describe.
+ */
+function targetOf(templateId: string | undefined, existing: TemplateRecord | undefined): DraftTarget {
+  if (templateId === undefined || existing === undefined) return { version: 1 }
+  return { templateId, version: existing.currentVersion + 1, currentVersion: existing.currentVersion }
+}
+
 /** Project a stored template row onto the public view. */
 function templateView(record: TemplateRecord): TemplateView {
   return {
     id: record.id,
     name: record.name,
     ...record.description === undefined ? {} : { description: record.description },
+    ...record.archived === true ? { archived: true } : {},
     currentVersion: record.currentVersion,
     versions: record.versions.map(version => ({
       version: version.version,

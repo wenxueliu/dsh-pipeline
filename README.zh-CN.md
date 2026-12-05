@@ -32,18 +32,21 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 
 **界面是只读的。** 没有建模板的表单，也没有启动按钮——创建模板、启动/轮询/中止 run 都通过对话让智能体去做，它自己调用下面两个工具。浏览器端是**查看目录**：流水线页面（模板与实例，都以 DAG 展示）+ 会话内的侧栏面板与头部入口。详见 [Web UI](#web-ui)。
 
+唯一需要你点的是**新模板的批准**：智能体没法自己把模板写进去，`create` 会停下来等你在一张审阅卡片上确认。那张卡片是浏览器里唯一的写操作入口，而且它只是**批准或否决智能体提出的东西**，本身不接受编辑。
+
 ### 30 秒上手
 
 在对话里贴这一句就行（已在本机实测跑通，约 5 秒完成）：
 
 > 建一条流水线“demo”：第一步用一句话说明跑通了；第二步把这句话改写一下再输出，依赖第一步。建完马上跑。
 
-智能体会依次做四件事：
+智能体会依次做五件事：
 
-1. `pipeline_template`（`create`）→ 得到模板 id，例如 `tpl-3e3fb3566297`
-2. `pipeline_run`（`start`）→ 立即返回 `run_id`，任务在后台跑
-3. `pipeline_run`（`get`）→ 轮询到 `succeeded` / `failed`
-4. 把每个任务的 `output` 读给你听
+1. `pipeline_template`（`preview`）→ 校验草案，不写盘；一条记录都还没建，你就先看到所有 `violations`
+2. **弹出一张审阅卡片**，上面是渲染好的草案；你点 **Create** 确认（点 **Keep editing** 则连同你的反馈打回去改）
+3. `pipeline_template`（`create`）→ 落盘，得到模板 id，例如 `tpl-3e3fb3566297`
+4. `pipeline_run`（`start`）→ 立即返回 `run_id`，任务在后台跑
+5. `pipeline_run`（`get`）→ 轮询到 `succeeded` / `failed`，再把每个任务的 `output` 读给你听
 
 同时界面上会出现三处变化：**会话头部右上角出现 `2/2` 这样的进度入口**；右侧栏的“流水线”标签页里，这次 run 以 **DAG** 展示，每个节点带状态，下面还有每个任务的耗时和折叠起来的输出；流水线页面的“实例”里也能看到这次 run，旁边的“模板”里是它的模板。
 
@@ -61,7 +64,10 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 - **同一次 run 的会话是一家人**：节点数 ≥2 的运行会得到一个容器会话，作为所有任务的父会话，因此在会话树里表现为一个可展开的条目（`pipeline run-xxx · 模板 vN`），任务在它下面。单节点运行不建容器——根会话下只有一个子会话，本来就没有歧义。
 - **run 不跨会话**：一次 run 归属于启动它的那个会话，只能在那个会话的会话头部/右栏看到，`listRuns` 也看不到别的会话的 run。想让另一个会话也跑一次，就在那个会话里再 `start` 一次。
 - 查看有哪些模板：对话里让智能体“列出流水线模板”，它调 `pipeline_template`（`action: "list"`）。
-- 改需求时**不要新建模板**：带上原 `template_id` 再 `create` 一次，会追加新版本，旧版本保留，run 还能指定 `template_version` 复跑旧版。
+- 改需求时**不要新建模板**：带上原 `template_id` 先 `preview` 再 `create`，会追加新版本，旧版本保留，run 还能指定 `template_version` 复跑旧版。审阅卡片会写明它将成为哪个版本（`v3`，当前服务的是 `v2`），所以追加版本不会被误当成新建模板。
+- **只改名字或描述**时用 `update`，不要 `create`：`update` 原地改元数据、保留 id，所以历史 run 仍然链着同一个模板；用 `create` 改造名字会多出一个版本，而任务图其实没变。
+- 追加版本时**不传 `description` 就沿用原有的**，不会清空——加一个版本不应该顺手改掉目录条目。
+- **没批准的草案不落任何持久存储**：它只在审阅卡片打开期间按会话暂存，确认过程中重启进程就得让智能体重新 `preview`。
 
 ### 一个真实例子
 
@@ -97,7 +103,7 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 
 - 每个任务都在**独立的新会话**里跑，所以任务的 `do` 要写成完整、自包含的指令——子会话看不到你与主智能体的对话历史，只能看到任务 prompt 里的 `do`、`params` 和上游任务的输出。
 - 任务之间靠 `depends_on` 串起来；依赖失败时，它的所有下游会被自动跳过，整个 run 记为 `failed`。
-- provider 相关的报错（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`）都是**启动前**报的，见下一节。
+- provider 相关的报错（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`）现在**创建时**就会报——`preview` 列出来、`create` 直接拒绝，所以一条永远跑不起来的模板进不了目录。run 启动前还会再查一次，因为 registry 之后可能变，见下一节。
 
 ## 配置
 
@@ -136,11 +142,17 @@ provider 会贯穿全部四层；其余开关只走第 2、3 层。一次运行�
 
 每个解析出的字段都保留来源，模板页面的 **配置** 标签页逐节点展示：生效值 + 由哪一层提供。同一标签页还展示该版本的可复制 JSON——就是 `pipeline_template` 接受的形式。
 
-模板可能指定宿主无法满足的 provider/model/preset 组合，这在任何任务启动前就会被检查（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`）。但它无法预知某个**模型 id** 能否在 provider 的接口形态上被调用——那种失败会落在任务上，其 `error` 现在携带 provider 自己的原文（例如“model X must be called via /provider/v1/messages”）。
+模板可能指定宿主无法满足的 provider/model/preset 组合；这在**预览和创建**时就会被检查（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`），并在任何任务启动前再查一次——因为两者之间 registry 可能已经变了。但它无法预知某个**模型 id** 能否在 provider 的接口形态上被调用——那种失败会落在任务上，其 `error` 现在携带 provider 自己的原文（例如“model X must be called via /provider/v1/messages”）。
 
 ## 工具
 
-`pipeline_template` — `create` / `list` / `get`。不带 `template_id` 的 create 会新建一个模板；带 `template_id` 时则追加一个版本，并保持早先版本不变。校验会拒绝空任务列表、重复 id、未知依赖或自依赖，以及环。
+`pipeline_template` — `preview` / `create` / `list` / `get` / `update` / `archive` / `unarchive`。**创作是两步**：`preview` 只校验、不写盘，一次返回全部 `violations`（带路径，如 `tasks[2].depends_on[0]: unknown task "reserch" (did you mean "research"?)`）、非阻断的 `warnings`，以及渲染好的 `markdown` 摘要；`create` 对同一份参数重新校验，然后**阻塞**等待用户在一张审阅卡片上点 **Create** 才落盘，用户选 **Keep editing** 时把反馈作为错误返回给模型。没有 `userQuestions` 服务、或调用方不是 live root agent 时一律拒绝，而不是放行。不带 `template_id` 的 create 会新建一个模板；带 `template_id` 时则追加一个版本，并保持早先版本不变。校验会拒绝空任务列表、重复 id、未知依赖或自依赖、环，以及这台宿主跑不起来的 provider/preset 组合。
+
+不用离开对话就能管理目录：
+
+- **`list` 支持过滤**：`query` 匹配名称、描述或 id，`include_archived` 把已归档的也带上。流水线页面的搜索框和「显示已归档」开关走的是同两个过滤条件，所以界面和模型对「列出」的理解是一致的。
+- **`archive` 是归档，不是删除。** 一条已记录的 run 里写着它的模板，删掉那一行会让这个引用悬空；归档会保留每个版本和每次 run 的可读性，默认从 `list` 里隐藏，并且在恢复之前**既拒绝新的 run、也拒绝追加新版本**。它和 create 一样要过阻塞式确认。`unarchive` 直接恢复、不问任何人——因为恢复访问从来不是危险的方向。
+- **`update` 只改元数据**：名称和描述，且保持 id 不变，所以每次 run 都还链着它。传入空字符串 `description` 表示清空该字段。任务图按版本不可变：改任务图不是 update，而是新版本，也就是那条追加路径。
 
 `pipeline_run` — `start` / `get` / `list` / `abort`。`start` 立即返回 run id；任务在后台继续执行，模型轮询 `get`，直到状态为 `succeeded`、`failed`、`aborted` 或 `interrupted`。任务的 `output` 与 `error` 出现在同一个结果里。
 
@@ -154,7 +166,7 @@ provider 会贯穿全部四层；其余开关只走第 2、3 层。一次运行�
 
 ## 状态
 
-模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`，格式 v2，仍可读 v1 行）中，落盘为 `$DSH_HOME/storages/dsh_pipeline_templates.json`，因此能跨 Session 存活，并由宿主上的每个 Session 共享。删除这个文件等于清空所有模板。
+模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`，格式 v3，仍可读 v1 / v2 行）中，落盘为 `$DSH_HOME/storages/dsh_pipeline_templates.json`，因此能跨 Session 存活，并由宿主上的每个 Session 共享。v3 新增了生命周期字段（`archived`、`updatedAt`），两者都是可选的，所以旧行读出来不变。删除这个文件等于清空所有模板——**包括已归档的**，这是归档唯一无法撤销的操作。
 
 一次运行会把自己的**已解析逐任务配置**写进它自己的 `plugin:dsh-pipeline/run` 记录，因此即使模板之后追加了路由不同的新版本，这次运行仍可从它自己的日志复现。
 
@@ -214,12 +226,13 @@ run 能回到它来自的模板——列表里的模板名和运行详情上的�
 
 - **头部入口**（`conversation.session.header.utilities`）显示最新 run 的 `done/total`，点击打开面板；旁边的第二个按钮跳转到流水线页面。Session 还没有 run 时不渲染任何内容。
 - **右侧栏标签页**（"Pipelines"，`sidebarRightTabs` 的 `pipeline` 类型）按最新优先列出本会话的 run。每个 run 展开后是它的 **DAG**，加上一行一个任务：状态符号、标题、耗时、错误，以及折叠的输出。run 运行期间耗时每秒刷新。
+- **右侧栏页类型**（“待建流水线”，`sidebarRightTabs` 的 `pipelinePreview` 类型）画的是**等待批准的那份草案**的图。它由审阅卡片上的 **查看任务图** 按钮打开，通过 `/api/dsh-pipeline/preview/{sessionId}` 读取——因为草案是**暂存**的，不归属于任何目录。任务清单用表格读着舒服，但依赖关系只有画成图才看得清，所以卡片和这个标签页用各自合适的形式展示同一份草案。页面挂载期间会轮询，确认结束、草案消失后会明确告诉你。
 
-会话内的数据通过既有的 `pipeline` Session projection 流动，不会有轮询打到服务器；流水线页面则通过 HTTP 读取宿主目录。
+会话内的数据通过既有的 `pipeline` Session projection 流动，不会有轮询打到服务器；流水线页面通过 HTTP 读取宿主目录；预览标签页是唯一读**易失状态**的表面，而且只在确认打开期间读。
 
 ### 宿主路由
 
-整个只读目录挂在一个前缀下，随插件生命周期注册在 Web 载体上：
+所有读路由都挂在一个前缀下，随插件生命周期注册在 Web 载体上：
 
 | 路由 | 内容 |
 |---|---|
@@ -227,8 +240,9 @@ run 能回到它来自的模板——列表里的模板名和运行详情上的�
 | `GET /api/dsh-pipeline/templates/{id}` | 该模板与它的 run |
 | `GET /api/dsh-pipeline/runs[?limit=N]` | run 目录，最新优先 |
 | `GET /api/dsh-pipeline/runs/{id}` | 该 run，以及（若仍在）它的模板 |
+| `GET /api/dsh-pipeline/preview/{sessionId}` | 该会话当前确认中展示的草案；没有则为 `null` |
 
-请求与其他 `/api` 路由一样需要认证，且没有任何写路由。创建模板、启动/轮询/中止 run 仍然只在智能体工具上，因为工具带着 run 所属的调用方 Agent —— 浏览器界面无法在别人的会话里启动任务。
+请求与其他 `/api` 路由一样需要认证，且**没有任何写路由**——连批准也不走 HTTP：审阅卡片把批准交回工具，落盘由工具在拿到答案后自己完成。创建模板、启动/轮询/中止 run 仍然只在智能体工具上，因为工具带着 run 所属的调用方 Agent —— 浏览器界面无法在别人的会话里启动任务。
 
 任务标题取自任务 `do` 的第一行（上限 120 个 code unit），依赖边取自 `depends_on`，都在第一个任务开跑前写下，所以 run 一开始就能画出完整图。早于依赖边字段产生的旧记录会显示为无边的孤立节点。
 
@@ -251,7 +265,11 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 | **实例列表 + 每个实例的 DAG** | ✅ agent_dashboard | ✅ 流水线页面 → 实例，带实时状态的 DAG |
 | **run 跨会话可见** | ✅ WebAPI + 看板 | ✅ 宿主目录（`dsh_pipeline_runs`）+ 单个只读 `/api/dsh-pipeline` 前缀 |
 | **界面里看任务输出** | ✅ task drawer + 会话时间线 | ✅ run 详情与侧栏面板里的输出折叠块 |
-| **在浏览器里创建 / 启动 / 中止** | ✅ control API + 对话框 | ❌ 只在智能体工具上，这是有意为之 |
+| **在浏览器里创建 / 启动 / 中止** | ✅ control API + 对话框 | ⚠️ 只在智能体工具上；浏览器能在审阅卡片上**批准**创建，但不能创作、启动或中止 |
+| **提交前的创作校验** | ✅ schema + DAG 检查 | ✅ 路径化、一次报全的 `preview`，并额外检查 provider 能力（否则要等 run 才失败） |
+| **模板生命周期（改名 / 退役）** | ✅ | ✅ 原地改元数据、用归档代替删除（run 仍链着它），已归档的模板拒绝新 run 与新版本 |
+| **目录搜索 / 过滤** | ✅ | ✅ 工具与页面都支持 `query` + `include_archived` |
+| **持久写入前的人工批准** | ✅ 对话框 | ✅ 阻塞式审阅卡片；没有可用的确认通道即视为拒绝 |
 | **模板版本之间的 diff** | ✅ | ❌ 所有版本都能看，但不做 diff |
 | **任务级详情页（attempt / 事件 / 产物）** | ✅ | ❌ 每个 run 只有一张 DAG + 一张表 |
 | 重试 / Attempt | ✅ Watchdog | ❌ 失败即终止，无重试 |
@@ -300,9 +318,14 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 
 - 没有重试、审批、输出校验、失败回滚、暂停/恢复，也没有 fan-in 模式。某个任务失败只会跳过它的下游传递闭包，这就是全部失败策略。与 harness_framework 的完整差距见上面的能力对照。
 - 任务作为调用方根 Agent 的子会话执行，`delivery: 'caller'`：没有任何完成通知到达模型，进度只能轮询。
+- 已归档的模板不在工作集里：在取消归档之前，`pipeline_run` 的 `start` 和 `pipeline_template` 的 `create` 都会以 `PIPELINE_TEMPLATE_ARCHIVED` 失败。归档之前记录下来的 run 保留其历史，仍可读。
 - 进程停止时仍在 `running` 的 run，从工具读回来是 `interrupted`，且永远不会续跑；`abort` 通过把剩余任务记为 skipped、run 记为 `aborted` 来收尾。侧栏面板读的是 projection，本身不含存活信息，因此在 `abort` 写下终态之前它仍显示为运行中。
-- 两处浏览器界面都是**只读**的：能看 run 与任务输出，但没有中止按钮，也没有进入任务子会话的链接。
+- 目录类界面是**只读**的：能看 run 与任务输出，但没有中止按钮，也没有进入任务子会话的链接。唯一的例外是审阅卡片上的 **Create** 按钮，它批准的是智能体已经起草好的模板——它没法自己组合出一个模板。
+- 审阅卡片属于 user-questions 的输入区，不属于本插件：插件只在它旁边加了一个 **查看任务图** 入口，而且遇到别的域发起的审阅时会隐藏。
 - DAG 是渲染，不是编辑器：节点不能拖动，布局只由 `depends_on` 算出。页面上选中的模板版本是客户端状态，刷新会回到当前版本。
+- 创建确认依赖 `ctx.userQuestions`（`dsh-user-questions` 服务 + 一个已连接的客户端）。无头部署或没有审阅 UI 的 profile 里，`create` 会**直接失败**而不是跳过确认——这是刻意的：模板是宿主级持久数据，静默创建比拒绝更糟。
+- 待确认的草案只存在于发起确认的那个进程内存里（按 Session 暂存）。确认期间进程重启，草案就没了，模型需要重新 `preview`；已经落盘的模板不受影响。
+- 预览里的 provider/preset 能力检查是**创建时**的快照。之后 profile 卸载了某个 provider，模板仍在目录里，跑到它时才在 `pipeline_run` 的启动检查上失败。
 - 流水线页面上显示的任务输出是目录里截断过的那份（8000 字符），完整文本在会话日志里。
 - `plugin:` 记录在会话格式迁移中是尽力保留的；run 历史不是可依赖的审计日志。
 - 外部 provider（`acp`、`codex`、`claude-code`）这里只收发纯文本。唯一透传的能力选项是任务的 `model`（通过 `agentOptions`），且只给声明了支持的 provider；`outputSchema`、preset 以及其他 agent 选项都没有传。

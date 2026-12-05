@@ -25,6 +25,8 @@ import { DagGraph } from '../src/client/DagGraph.tsx'
 import type { DagGraphTask } from '../src/client/DagGraph.tsx'
 import { PipelinePanel } from '../src/client/PipelinePanel.tsx'
 import { PipelineButton } from '../src/client/PipelineButton.tsx'
+import { previewTasks, readPreview } from '../src/client/PreviewPanel.tsx'
+import { ReviewAction } from '../src/client/ReviewAction.tsx'
 import { en } from '../src/client/locales.ts'
 import type { PipelineKey } from '../src/client/locales.ts'
 import { fill } from '../src/client/locales.ts'
@@ -153,5 +155,95 @@ describe('PipelineButton', () => {
   it('adds the catalog jump only when the layout service is available', () => {
     expect(button(runView())).not.toContain(en['panel.seeAll'])
     expect(button(runView(), () => undefined)).toContain(en['panel.seeAll'])
+  })
+})
+
+describe('readPreview', () => {
+  const payload = {
+    preview: {
+      previewId: 'prev-1',
+      stagedAt: 1_796_000_000_000,
+      draft: {
+        name: 'tech-article',
+        description: 'research then draft',
+        tasks: [
+          { id: 'research', do: 'Research the topic', output: 'notes' },
+          { id: 'draft', do: 'Write 800 words', depends_on: ['research'] },
+        ],
+      },
+      target: { version: 1 },
+    },
+  }
+
+  it('reads a staged draft', () => {
+    const preview = readPreview(payload)
+    expect(preview?.draft.name).toBe('tech-article')
+    expect(preview?.draft.tasks.map(task => task.id)).toEqual(['research', 'draft'])
+    expect(preview?.draft.tasks[1]?.dependsOn).toEqual(['research'])
+    expect(preview?.target.version).toBe(1)
+  })
+
+  it('reads nothing under review as undefined, not as a failure', () => {
+    expect(readPreview({ preview: null })).toBeUndefined()
+  })
+
+  it('drops a payload with no usable task', () => {
+    expect(readPreview({ preview: { draft: { name: 'x', tasks: [{}] }, target: { version: 1 } } })).toBeUndefined()
+    expect(readPreview({})).toBeUndefined()
+    expect(readPreview(null)).toBeUndefined()
+  })
+
+  it('keeps the append target it was given', () => {
+    const preview = readPreview({
+      ...payload,
+      preview: { ...payload.preview, target: { templateId: 'tpl-1', version: 3, currentVersion: 2 } },
+    })
+    expect(preview?.target).toEqual({ templateId: 'tpl-1', version: 3, currentVersion: 2 })
+  })
+})
+
+describe('previewTasks', () => {
+  const preview = readPreview({
+    preview: {
+      previewId: 'prev-1',
+      stagedAt: 1,
+      draft: {
+        name: 'x',
+        tasks: [
+          { id: 'research', do: 'Research the topic', model: 'm1', output: 'notes' },
+          { id: 'draft', do: 'Write it', depends_on: ['research'] },
+        ],
+      },
+      target: { version: 1 },
+    },
+  })
+
+  it('draws every task as pending, with its edges', () => {
+    const tasks = previewTasks(preview!)
+    expect(tasks.map(task => task.status)).toEqual(['pending', 'pending'])
+    expect(tasks[1]?.dependsOn).toEqual(['research'])
+  })
+
+  it('shows the authored routing and carries the full instruction', () => {
+    const tasks = previewTasks(preview!)
+    expect(tasks[0]?.subtitle).toBe('m1')
+    expect(tasks[0]?.detail).toBe('Research the topic')
+    expect(tasks[0]?.instruction).toBe('notes')
+  })
+})
+
+describe('ReviewAction', () => {
+  const action = (id: string) => renderToStaticMarkup(
+    <ReviewAction review={{ id, question: 'Create it?', plan: '# x' }} requestKey="k1" openPreview={() => undefined} t={t} />,
+  )
+
+  it('opens the graph for the pipeline review', () => {
+    const markup = action('pipeline-template-review')
+    expect(markup).toContain(en['preview.openGraph'])
+    expect(markup).toContain('data-pipeline-review="k1"')
+  })
+
+  it('stays out of another domain’s review', () => {
+    expect(action('plan-review')).toBe('')
   })
 })

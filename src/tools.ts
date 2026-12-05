@@ -9,6 +9,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { declinedError, reviewDraft } from './confirm.ts'
+import type { UserQuestions } from './confirm.ts'
+import { PipelineError } from './errors.ts'
+import type { CreateTemplateInput, TaskDefaultsView, TaskDefinition } from './types.ts'
 
 /** Cordis plugin name. */
 export const name = 'pipeline-tools'
@@ -53,6 +57,49 @@ function callingAgent(agent: Agent | undefined, toolName: string): Agent {
   return agent
 }
 
+/** Normalize one authored task from the tool's snake_case arguments. */
+function taskOf(task: {
+  id: string
+  do: string
+  depends_on?: string[] | undefined
+  agent?: string | undefined
+  model?: string | undefined
+  reasoning_effort?: string | undefined
+  max_tokens?: number | undefined
+  agent_preset?: string | undefined
+  output?: string | undefined
+}): TaskDefinition {
+  return {
+    id: task.id,
+    do: task.do,
+    ...task.depends_on === undefined ? {} : { depends_on: task.depends_on },
+    ...task.agent === undefined ? {} : { agent: task.agent },
+    ...task.model === undefined ? {} : { model: task.model },
+    ...task.reasoning_effort === undefined ? {} : { reasoningEffort: task.reasoning_effort },
+    ...task.max_tokens === undefined ? {} : { maxTokens: task.max_tokens },
+    ...task.agent_preset === undefined ? {} : { agentPreset: task.agent_preset },
+    ...task.output === undefined ? {} : { output: task.output },
+  }
+}
+
+/** Normalize the version-level defaults from the tool's snake_case arguments. */
+function defaultsOf(defaults: {
+  provider?: string | undefined
+  model?: string | undefined
+  reasoning_effort?: string | undefined
+  max_tokens?: number | undefined
+  agent_preset?: string | undefined
+} | undefined): TaskDefaultsView | undefined {
+  if (defaults === undefined) return undefined
+  return {
+    ...defaults.provider === undefined ? {} : { provider: defaults.provider },
+    ...defaults.model === undefined ? {} : { model: defaults.model },
+    ...defaults.reasoning_effort === undefined ? {} : { reasoningEffort: defaults.reasoning_effort },
+    ...defaults.max_tokens === undefined ? {} : { maxTokens: defaults.max_tokens },
+    ...defaults.agent_preset === undefined ? {} : { agentPreset: defaults.agent_preset },
+  }
+}
+
 const TASK_ITEM_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -90,58 +137,120 @@ export function apply(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'pipeline_template',
     description: [
-      'Create, list, or read durable DAG pipeline templates. Use this when the user asks for a multi-step workflow that should run as separate agents, or asks to see or revise a saved one.',
+      'Author, list, or read durable DAG pipeline templates. Use this when the user asks for a multi-step workflow that should run as separate agents, or asks to see or revise a saved one.',
       'A template is a named task graph; each task runs in its own new Session and may depend on earlier tasks. A task\'s `do` must be self-contained: its child Session sees only `do`, the run `params`, and its upstream tasks\' outputs, never this conversation.',
+      'AUTHORING IS TWO STEPS. First call action "preview" with the full draft: it validates structure, the graph, and whether this host can run every task, and returns `violations` (problems that block a create), `warnings` (notes worth showing), and a rendered `markdown` summary. Nothing is written. Fix every violation and preview again; repeat as many times as needed, and ask the user about anything still ambiguous with ask_user_question rather than guessing — a task\'s `do` is the only thing its child will ever see, so a vague instruction cannot be repaired later.',
+      'When preview answers with no violations, call action "create" with the SAME arguments. The create shows the rendered draft to the user as a blocking confirmation and only writes once they approve; choosing to keep editing returns their feedback as an error, so revise and preview again. Never call create before a preview of those exact arguments came back clean, and never call create twice for the same draft.',
       'create without template_id starts a new template. create with template_id appends a new version and leaves earlier versions intact. Templates persist across sessions; prefer appending a version over creating a duplicate template when revising a pipeline.',
-      'Example create: { "action": "create", "name": "tech-article", "tasks": [ { "id": "research", "do": "Research the topic and list findings", "output": "notes" }, { "id": "draft", "do": "Write 800 words from the notes", "depends_on": ["research"], "output": "draft" } ] }.',
+      'Example round: preview { "action": "preview", "name": "tech-article", "tasks": [ { "id": "research", "do": "Research the topic and list findings", "output": "notes" }, { "id": "draft", "do": "Write 800 words from the notes", "depends_on": ["research"], "output": "draft" } ] } → then create with the same name and tasks.',
       'Each task runs in its own new Session, so it can pick its own model: set `defaults` once for the whole template (provider, model, reasoning_effort, max_tokens, agent_preset) and let a task override any of them. Resolution order is plugin default → template defaults → task. A run may override the provider for every task.',
       'List before creating when the user may already have a suitable template.',
+      'The catalog is filterable: action "list" takes `query` (matches name, description, or id) and `include_archived`. Archiving is how a template is retired — nothing is deleted, because a recorded run names its template; an archived template keeps its versions, refuses new runs, and comes back with action "unarchive". "archive" needs the template_id and blocks on a confirmation; "unarchive" needs only the id, because restoring access is never the risky direction.',
+      'To change a template\'s name or description, use action "update" with template_id plus the fields to change; it keeps the id, so runs stay linked. The task graph is immutable per version — to change it, preview and create again with the same template_id to append a version.',
     ].join(' '),
     parameters: {
-      action: { type: 'string', required: true, enum: ['create', 'list', 'get'], description: 'Operation to perform.' },
-      template_id: { type: 'string', description: 'Existing template id: required for get, optional for create (append a version).' },
-      name: { type: 'string', description: 'Template name, required for create.' },
-      description: { type: 'string', description: 'Optional human-readable template description.' },
-      tasks: { type: 'array', items: TASK_ITEM_SCHEMA, description: 'Complete task graph, required for create.' },
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['preview', 'create', 'list', 'get', 'update', 'archive', 'unarchive'],
+        description: 'Operation to perform. "preview" validates and renders a draft without writing it.',
+      },
+      template_id: { type: 'string', description: 'Existing template id: required for get, update, archive, and unarchive; optional for preview/create (append a version).' },
+      name: { type: 'string', description: 'Template name: required for preview and create; a new name for update.' },
+      description: { type: 'string', description: 'Human-readable template description. On update, an empty string clears it.' },
+      tasks: { type: 'array', items: TASK_ITEM_SCHEMA, description: 'Complete task graph, required for preview and create.' },
       defaults: DEFAULTS_SCHEMA,
+      query: { type: 'string', description: 'For action "list": case-insensitive text matched against name, description, and id.' },
+      include_archived: { type: 'boolean', description: 'For action "list": include archived templates, which are hidden by default.' },
     },
     output: jsonOutput({ type: 'json' }),
-    execute(args) {
-      if (args.action === 'list') return Promise.resolve(asJson({ templates: ctx.pipelines.listTemplates() }))
+    async execute(args, exec) {
+      if (args.action === 'list') {
+        return asJson({
+          templates: ctx.pipelines.listTemplates({
+            ...args.query === undefined ? {} : { query: args.query },
+            ...args.include_archived === undefined ? {} : { includeArchived: args.include_archived },
+          }),
+        })
+      }
       if (args.action === 'get') {
         if (args.template_id === undefined) throw new ToolArgsError(['template_id is required for action "get"'])
-        return Promise.resolve(asJson({ template: ctx.pipelines.getTemplate(args.template_id) }))
+        return asJson({ template: ctx.pipelines.getTemplate(args.template_id) })
       }
-      if (args.name === undefined || args.tasks === undefined) {
-        throw new ToolArgsError(['name and tasks are required for action "create"'])
-      }
-      const tasks = args.tasks.map(task => ({
-        id: task.id,
-        do: task.do,
-        ...task.depends_on === undefined ? {} : { depends_on: task.depends_on },
-        ...task.agent === undefined ? {} : { agent: task.agent },
-        ...task.model === undefined ? {} : { model: task.model },
-        ...task.reasoning_effort === undefined ? {} : { reasoningEffort: task.reasoning_effort },
-        ...task.max_tokens === undefined ? {} : { maxTokens: task.max_tokens },
-        ...task.agent_preset === undefined ? {} : { agentPreset: task.agent_preset },
-        ...task.output === undefined ? {} : { output: task.output },
-      }))
-      const defaults = args.defaults === undefined
-        ? undefined
-        : {
-          ...args.defaults.provider === undefined ? {} : { provider: args.defaults.provider },
-          ...args.defaults.model === undefined ? {} : { model: args.defaults.model },
-          ...args.defaults.reasoning_effort === undefined ? {} : { reasoningEffort: args.defaults.reasoning_effort },
-          ...args.defaults.max_tokens === undefined ? {} : { maxTokens: args.defaults.max_tokens },
-          ...args.defaults.agent_preset === undefined ? {} : { agentPreset: args.defaults.agent_preset },
+      if (args.action === 'update') {
+        if (args.template_id === undefined) throw new ToolArgsError(['template_id is required for action "update"'])
+        if (args.name === undefined && args.description === undefined) {
+          throw new ToolArgsError(['update needs name or description; the task graph changes by appending a version, not by update'])
         }
-      return ctx.pipelines.createTemplate({
+        return asJson({
+          template: await ctx.pipelines.updateTemplate(args.template_id, {
+            ...args.name === undefined ? {} : { name: args.name },
+            // An explicit empty string clears the description; omitting it leaves it.
+            ...args.description === undefined ? {} : { description: args.description.trim() === '' ? undefined : args.description },
+          }),
+        })
+      }
+      if (args.action === 'unarchive') {
+        if (args.template_id === undefined) throw new ToolArgsError(['template_id is required for action "unarchive"'])
+        // Restoring capability is never the risky direction, so it asks nobody.
+        return asJson({ template: await ctx.pipelines.unarchiveTemplate(args.template_id) })
+      }
+      if (args.action === 'archive') {
+        if (args.template_id === undefined) throw new ToolArgsError(['template_id is required for action "archive"'])
+        return asJson({ template: await archiveWithReview(ctx, args.template_id, callingAgent(exec.agent, 'pipeline_template'), exec.signal) })
+      }
+      const verb = args.action
+      if (args.name === undefined || args.tasks === undefined) {
+        throw new ToolArgsError([`name and tasks are required for action "${verb}"`])
+      }
+      const defaults = defaultsOf(args.defaults)
+      const input: CreateTemplateInput = {
         ...args.template_id === undefined ? {} : { templateId: args.template_id },
         name: args.name,
         ...args.description === undefined ? {} : { description: args.description },
-        tasks,
+        tasks: args.tasks.map(taskOf),
         ...defaults === undefined ? {} : { defaults },
-      }).then(template => asJson({ template }))
+      }
+      if (args.action === 'preview') return asJson({ preview: ctx.pipelines.inspectTemplate(input) })
+
+      // Only a clean preview may be created. Re-inspecting here rather than
+      // trusting the model's earlier call keeps the check honest: the draft that
+      // is committed is exactly the draft that was validated.
+      const inspection = ctx.pipelines.inspectTemplate(input)
+      if (inspection.violations.length > 0) {
+        throw new PipelineError(inspection.violations.join('; '), 'PIPELINE_TEMPLATE_INVALID', { violations: inspection.violations })
+      }
+      const caller = callingAgent(exec.agent, 'pipeline_template')
+      // Stage the draft before asking, so the browser can draw the same graph the
+      // confirmation card describes; the create's own settlement clears it.
+      const sessionId = caller.session.id
+      const staged = inspection.draft === undefined || inspection.target === undefined
+        ? undefined
+        : ctx.pipelines.stagePreview(sessionId, inspection.draft, inspection.target)
+      let outcome: Awaited<ReturnType<typeof reviewDraft>>
+      try {
+        outcome = await reviewDraft(ctx.get('userQuestions') as UserQuestions | undefined, 'create', {
+          markdown: inspection.markdown,
+          name: input.name,
+          target: staged === undefined
+            ? 'a new pipeline template'
+            : staged.target.templateId === undefined
+              ? 'a new pipeline template'
+              : `version ${String(staged.target.version)} of pipeline template`,
+          agent: caller,
+          signal: exec.signal,
+        })
+      } finally {
+        // The review is over either way; a stale draft would be drawn as if a
+        // later confirmation were showing it.
+        ctx.pipelines.clearPreview(sessionId)
+      }
+      if (!outcome.approved) throw declinedError(outcome.feedback)
+      const created = await ctx.pipelines.createTemplate(input)
+      return asJson({
+        template: created,
+        ...inspection.warnings.length === 0 ? {} : { warnings: inspection.warnings },
+      })
     },
   }))
 
@@ -193,4 +302,61 @@ export function apply(ctx: Context): void {
       return asJson({ run: ctx.pipelines.getRun(caller, args.run_id) })
     },
   }))
+
+/**
+ * Retire a template behind the same blocking confirmation a create uses.
+ *
+ * Archiving is reversible, but it silently stops every new run of a template
+ * other Sessions may depend on, so it is not something the model decides alone.
+ * @param ctx - context carrying the pipeline service and the user-questions seam.
+ * @param templateId - the template to archive.
+ * @param caller - the live root Agent the review belongs to.
+ * @param signal - the call's cancellation.
+ * @returns the archived template.
+ * @throws {@link PipelineError} when the review is unavailable or refused.
+ */
+async function archiveWithReview(
+  ctx: Context,
+  templateId: string,
+  caller: Agent,
+  signal: AbortSignal | undefined,
+): Promise<import('./types.ts').TemplateView> {
+  const template = ctx.pipelines.getTemplate(templateId)
+  if (template.archived === true) {
+    throw new PipelineError(
+      `pipeline template "${templateId}" is already archived; nothing to do`,
+      'PIPELINE_TEMPLATE_INVALID',
+      { violations: [`template_id: "${templateId}" is already archived`] },
+    )
+  }
+  const outcome = await reviewDraft(ctx.get('userQuestions') as UserQuestions | undefined, 'archive', {
+    markdown: renderArchiveMarkdown(template),
+    name: template.name,
+    target: 'pipeline template',
+    agent: caller,
+    ...signal === undefined ? {} : { signal },
+  })
+  if (!outcome.approved) throw declinedError(outcome.feedback)
+  return ctx.pipelines.archiveTemplate(templateId)
+}
+
+/**
+ * Summarize what archiving one template does, for the review card.
+ * @param template - the template about to be archived.
+ * @returns markdown starting with a `#` heading.
+ */
+function renderArchiveMarkdown(template: import('./types.ts').TemplateView): string {
+  const lines = [
+    `# Archive pipeline “${template.name}”`,
+    `Retires template \`${template.id}\` (${String(template.versions.length)} version${template.versions.length === 1 ? '' : 's'}, currently v${String(template.currentVersion)}).`,
+    '',
+    '**Nothing is deleted.** Every version and every past run stays readable.',
+    '',
+    'While archived:',
+    '- new runs are refused until it is unarchived;',
+    '- it is hidden from `pipeline_template` action "list" unless `include_archived` is set;',
+    '- appending a version with `create` is refused too — unarchive first.',
+  ]
+  return lines.join('\n')
+}
 }

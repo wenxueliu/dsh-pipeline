@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { taskDefinitionSchema, templateRecordSchema, templatesDomain, validateTemplate } from '../src/templates.ts'
+import { buildTemplateRecord, issueMessage, latestVersionAt, matchesFilter, taskDefinitionSchema, templateRecordSchema, templatesDomain, validateTemplate } from '../src/templates.ts'
 import type { TaskDefinition } from '../src/types.ts'
 
 const task = (id: string, depends_on?: string[]): TaskDefinition => ({
@@ -10,27 +10,64 @@ const task = (id: string, depends_on?: string[]): TaskDefinition => ({
 
 describe('validateTemplate', () => {
   it('accepts an acyclic graph', () => {
-    expect(validateTemplate([task('a'), task('b', ['a']), task('c', ['a', 'b']), task('d')])).toBeUndefined()
+    expect(validateTemplate([task('a'), task('b', ['a']), task('c', ['a', 'b']), task('d')])).toEqual([])
   })
 
   it('rejects an empty task list', () => {
-    expect(validateTemplate([])).toContain('at least one task')
+    expect(validateTemplate([]).join(' ')).toContain('at least one task')
   })
 
-  it('rejects duplicate ids', () => {
-    expect(validateTemplate([task('a'), task('a')])).toContain('duplicate task id')
+  it('rejects duplicate ids, naming both positions', () => {
+    const violations = validateTemplate([task('a'), task('b'), task('a')])
+    expect(violations).toHaveLength(1)
+    expect(violations[0]).toContain('tasks[2].id: duplicate task id "a"')
+    expect(violations[0]).toContain('tasks[0]')
   })
 
-  it('rejects an unknown dependency', () => {
-    expect(validateTemplate([task('a', ['missing'])])).toContain('unknown task')
+  it('rejects an unknown dependency at its path', () => {
+    const violations = validateTemplate([task('a', ['missing'])])
+    expect(violations[0]).toContain('tasks[0].depends_on[0]: unknown task "missing"')
+  })
+
+  it('suggests the nearest id for a typo', () => {
+    const violations = validateTemplate([task('research'), task('draft', ['reserch'])])
+    expect(violations[0]).toContain('did you mean "research"?')
   })
 
   it('rejects a self dependency', () => {
-    expect(validateTemplate([task('a', ['a'])])).toContain('depends on itself')
+    expect(validateTemplate([task('a', ['a'])]).join(' ')).toContain('depends on itself')
   })
 
-  it('rejects a cycle', () => {
-    expect(validateTemplate([task('a', ['b']), task('b', ['c']), task('c', ['a'])])).toContain('dependency cycle')
+  it('rejects a cycle, printing the loop once', () => {
+    const violations = validateTemplate([task('a', ['b']), task('b', ['c']), task('c', ['a'])])
+    expect(violations).toHaveLength(1)
+    expect(violations[0]).toContain('dependency cycle')
+    expect(violations[0]).toContain('"a"')
+  })
+
+  it('reports every independent violation in one pass', () => {
+    // The authoring loop fixes a whole list per revision, never one line at a time.
+    const violations = validateTemplate([
+      task('a', ['ghost']),
+      task('b', ['b']),
+      task('c', ['a']),
+      task('a', ['c']),
+    ])
+    expect(violations.length).toBeGreaterThanOrEqual(3)
+    expect(violations.join('\n')).toContain('unknown task "ghost"')
+    expect(violations.join('\n')).toContain('depends on itself')
+    expect(violations.join('\n')).toContain('duplicate task id')
+  })
+})
+
+describe('issueMessage', () => {
+  it('qualifies a root issue with the submitted object name', () => {
+    expect(issueMessage('template', { path: [], message: 'must be an object' })).toBe('template: must be an object')
+  })
+
+  it('renders array indices as brackets', () => {
+    expect(issueMessage('template', { path: ['tasks', 2, 'depends_on', 0], message: 'too small' }))
+      .toBe('template.tasks[2].depends_on[0]: too small')
   })
 })
 
@@ -59,9 +96,21 @@ describe('template schema generations', () => {
     expect(parsed.versions[0]?.tasks[0]?.model).toBeUndefined()
   })
 
-  it('declares v2 while still accepting v1 rows', () => {
-    expect(templatesDomain.version).toBe(2)
-    expect(templatesDomain.compatibleVersions).toEqual([1])
+  it('declares v3 while still accepting v1 and v2 rows', () => {
+    expect(templatesDomain.version).toBe(3)
+    expect(templatesDomain.compatibleVersions).toEqual([1, 2])
+  })
+
+  it('reads a row without lifecycle fields as a live template', () => {
+    const parsed = templateRecordSchema.parse(v1Record)
+    expect(parsed.archived).toBeUndefined()
+    expect(parsed.updatedAt).toBeUndefined()
+  })
+
+  it('round-trips the archive flag', () => {
+    const parsed = templateRecordSchema.parse({ ...v1Record, archived: true, updatedAt: 1_700_000_000_000 })
+    expect(parsed.archived).toBe(true)
+    expect(parsed.updatedAt).toBe(1_700_000_000_000)
   })
 
   it('accepts the new per-task knobs', () => {
@@ -100,5 +149,106 @@ describe('template schema generations', () => {
       ...v1Record,
       versions: [{ version: 1, tasks: [{ id: 'a', do: 'work' }], createdAt: 1, defaults: { temperture: 1 } }],
     }).success).toBe(false)
+  })
+})
+
+/** A stored template row, for the catalog-filter and ordering checks. */
+const row = (overrides: Record<string, unknown> = {}) => templateRecordSchema.parse({
+  id: 'tpl-a',
+  name: 'tech-article',
+  description: 'research, draft, review',
+  currentVersion: 1,
+  versions: [{ version: 1, tasks: [{ id: 'a', do: 'work' }], createdAt: 1_000 }],
+  ...overrides,
+})
+
+describe('matchesFilter', () => {
+  it('hides an archived template unless the filter asks for it', () => {
+    const archived = row({ archived: true })
+    expect(matchesFilter(archived, {})).toBe(false)
+    expect(matchesFilter(archived, { includeArchived: true })).toBe(true)
+  })
+
+  it('keeps a live template', () => {
+    expect(matchesFilter(row(), {})).toBe(true)
+  })
+
+  it('matches the query against name, description, and id, case-insensitively', () => {
+    const live = row()
+    expect(matchesFilter(live, { query: 'ARTICLE' })).toBe(true)
+    expect(matchesFilter(live, { query: 'draft' })).toBe(true)
+    expect(matchesFilter(live, { query: 'tpl-a' })).toBe(true)
+    expect(matchesFilter(live, { query: 'omnihub' })).toBe(false)
+  })
+
+  it('treats a blank query as no filter', () => {
+    expect(matchesFilter(row(), { query: '   ' })).toBe(true)
+  })
+
+  it('combines the query with the archive toggle', () => {
+    const archived = row({ archived: true })
+    expect(matchesFilter(archived, { query: 'article' })).toBe(false)
+    expect(matchesFilter(archived, { query: 'article', includeArchived: true })).toBe(true)
+  })
+})
+
+describe('latestVersionAt', () => {
+  it('reports the newest version time across the history', () => {
+    const record = row({
+      currentVersion: 2,
+      versions: [
+        { version: 1, tasks: [{ id: 'a', do: 'work' }], createdAt: 1_000 },
+        { version: 2, tasks: [{ id: 'a', do: 'work' }], createdAt: 5_000 },
+      ],
+    })
+    expect(latestVersionAt(record)).toBe(5_000)
+  })
+})
+
+describe('buildTemplateRecord', () => {
+  const tasks = [{ id: 'b', do: 'new work' }]
+  const existing = row({
+    id: 'tpl-a',
+    description: 'research, draft, review',
+  })
+
+  it('creates a first version for a new template', () => {
+    const record = buildTemplateRecord(undefined, { name: 'fresh', tasks }, 'tpl-new', 9_000)
+    expect(record.id).toBe('tpl-new')
+    expect(record.currentVersion).toBe(1)
+    expect(record.versions).toHaveLength(1)
+    expect(record.updatedAt).toBe(9_000)
+    expect(record.description).toBeUndefined()
+  })
+
+  it('appends the next version and keeps the id', () => {
+    const record = buildTemplateRecord(existing, { name: 'tech-article', tasks }, 'tpl-ignored', 9_000)
+    expect(record.id).toBe('tpl-a')
+    expect(record.currentVersion).toBe(2)
+    expect(record.versions.map(version => version.version)).toEqual([1, 2])
+    expect(record.versions[1]?.tasks).toEqual(tasks)
+  })
+
+  it('keeps the stored description when the draft names none', () => {
+    // Adding a version must not quietly edit the catalog entry.
+    const record = buildTemplateRecord(existing, { name: 'tech-article', tasks }, 'x', 9_000)
+    expect(record.description).toBe('research, draft, review')
+  })
+
+  it('overwrites the description when the draft names one', () => {
+    const record = buildTemplateRecord(existing, { name: 'tech-article', description: 'new text', tasks }, 'x', 9_000)
+    expect(record.description).toBe('new text')
+  })
+
+  it('preserves the archive flag across an append', () => {
+    const archived = row({ archived: true })
+    const record = buildTemplateRecord(archived, { name: 'tech-article', tasks }, 'x', 9_000)
+    expect(record.archived).toBe(true)
+  })
+
+  it('stamps defaults onto the new version only', () => {
+    const record = buildTemplateRecord(existing, { name: 'tech-article', tasks, defaults: { provider: 'spawn' } }, 'x', 9_000)
+    expect(record.versions[1]?.defaults).toEqual({ provider: 'spawn' })
+    expect(record.versions[0]?.defaults).toBeUndefined()
   })
 })

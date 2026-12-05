@@ -32,18 +32,21 @@ The bundle patch adds two rows: `pipeline` (the `ctx.pipelines` service) and `pi
 
 **The UI is read-only.** There is no authoring form and no run button: creating a template and starting, polling, or aborting a run all happen by asking the agent in conversation, and it calls the two tools itself. The browser half is a **catalog view** — the Pipelines page (templates and their runs as DAGs) plus the Session panel and header entry. See [Web UI](#web-ui).
 
+The one thing you do click is the **approval of a new template**: the agent cannot commit one on its own, so a create stops and waits for you on a review card. That card is the only writing control the browser offers, and it grants or refuses an action the agent proposed — it never authors one.
+
 ### Thirty-second start
 
 Paste this into the conversation (verified end to end here; it finished in about 5 seconds):
 
 > Create a pipeline "demo": step one says in one sentence that the run works; step two rewrites that sentence and prints it, depending on step one. Run it as soon as it exists.
 
-The agent then does four things:
+The agent then does five things:
 
-1. `pipeline_template` (`create`) → returns a template id such as `tpl-3e3fb3566297`
-2. `pipeline_run` (`start`) → returns a `run_id` immediately; tasks run in the background
-3. `pipeline_run` (`get`) → polls until `succeeded` / `failed`
-4. Reads each task's `output` back to you
+1. `pipeline_template` (`preview`) → validates the draft and writes nothing; you see any `violations` before a single row exists
+2. **A review card appears** with the rendered draft; you click **Create** (or **Keep editing**, which sends the draft back with your feedback)
+3. `pipeline_template` (`create`) → commits it and returns a template id such as `tpl-3e3fb3566297`
+4. `pipeline_run` (`start`) → returns a `run_id` immediately; tasks run in the background
+5. `pipeline_run` (`get`) → polls until `succeeded` / `failed`, then reads each task's `output` back to you
 
 Three things then appear in the UI: a **`2/2` progress entry in the top-right of the Session header**; the **"Pipelines" tab in the right sidebar**, where the run draws as a DAG with each task's state, duration, and output; and the run also shows up on the **Pipelines page** under Instances, next to its template under Templates.
 
@@ -61,7 +64,10 @@ So:
 - **A run's Sessions form one family.** A run of more than one task gets a container Session that parents every task, so it appears in the session tree as one expandable entry (`pipeline run-xxx · template vN`) with the tasks underneath. A single-task run skips the container: one child under the root already reads unambiguously.
 - **Runs belong to their Session, but the catalog is host-wide.** Only the owning Session's header and sidebar panel show a run's live progress through the projection, and `listRuns` never sees another Session's runs. The **Pipelines page** lists runs from every Session, read from a derived host catalog, so you can find work started anywhere. To run the same template elsewhere, `start` it again from that Session.
 - To see what exists, ask the agent to list the templates; it calls `pipeline_template` with `action: "list"`.
-- To change a pipeline, do not create a new one: `create` again with the same `template_id` to append a version. Earlier versions stay intact and a run can pin `template_version`.
+- To change a pipeline, do not create a new one: `preview` then `create` again with the same `template_id` to append a version. Earlier versions stay intact and a run can pin `template_version`. The review card names the version it would become (`v3`, currently serving `v2`), so an append is never mistaken for a new template.
+- To change only the **name or description**, use `update` rather than `create`: it edits the metadata in place and keeps the id, so past runs stay linked to the same template. Renaming through `create` would add a version whose task graph never changed.
+- An append that omits `description` **keeps the existing one**; adding a version should never quietly edit the catalog entry.
+- **An unapproved draft is not stored anywhere durable.** It is staged per Session only while its review card is open, so a restart during the review means asking the agent to preview again.
 
 ### A real example
 
@@ -98,7 +104,7 @@ To stop mid-run, say "abort that run". The agent calls `pipeline_run` with `acti
 
 - Every task runs in **its own new Session**, which sees none of your conversation with the main agent. Write each task's `do` as a complete, self-contained instruction; the child gets only `do`, the run `params`, and its upstream tasks' outputs.
 - Tasks are wired by `depends_on`. When one fails, its transitive dependents are skipped and the run is recorded as `failed`.
-- Provider failures (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`) are raised before any task starts; see the next section.
+- Provider failures (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`) are raised at **create** time now — `preview` reports them and `create` refuses — so a template no run could start never reaches the catalog. They are re-checked when a run starts, since a provider can disappear afterwards; see the next section.
 
 ## Configuration
 
@@ -135,13 +141,19 @@ Provider cascades through all four layers; the other knobs cascade through layer
 
 Every resolved field keeps its provenance, and the template page's **Config** tab shows it per node: the effective value plus which layer supplied it. That tab also shows the template version as the copyable JSON `pipeline_template` accepts.
 
-A template may name a provider/model/preset combination the host cannot honour; that is checked before any task starts (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`). It cannot, however, know whether a *model id* is callable on the provider's wire API — that failure surfaces on the task, whose `error` now carries the provider's own message (for example "model X must be called via /provider/v1/messages").
+A template may name a provider/model/preset combination the host cannot honour; that is checked when the draft is previewed and created (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`), and again before any task starts, because the registry can change in between. It cannot, however, know whether a *model id* is callable on the provider's wire API — that failure surfaces on the task, whose `error` now carries the provider's own message (for example "model X must be called via /provider/v1/messages").
 
 Set these on the `pipeline` row in `cordis.yml`. Providers named in a template must be registered on the host, otherwise `startRun` fails with `PIPELINE_PROVIDER_UNAVAILABLE` before any task starts. `defaultProvider` names that registered Session provider: `spawn` is the plain new-Session backend, while ACP-backed providers launch an external agent (Codex, Claude Code) and exchange text. Naming `model` on a provider without model support fails with `PIPELINE_CAPABILITY_UNAVAILABLE`.
 
 ## Tools
 
-`pipeline_template` — `create` / `list` / `get`. A create without `template_id` starts a new template; with `template_id` it appends a version and leaves earlier versions intact. Validation rejects empty task lists, duplicate ids, unknown or self dependencies, and cycles.
+`pipeline_template` — `preview` / `create` / `list` / `get` / `update` / `archive` / `unarchive`. **Authoring is two steps**: `preview` only validates and writes nothing, returning every `violation` at once (path-qualified, e.g. `tasks[2].depends_on[0]: unknown task "reserch" (did you mean "research"?)`), non-blocking `warnings`, and a rendered `markdown` summary; `create` re-validates the same arguments, then **blocks** until the user approves on a review card — choosing "Keep editing" returns their feedback to the model as an error. With no `userQuestions` service, or a caller that is not a live root agent, the create is refused rather than allowed. A create without `template_id` starts a new template; with `template_id` it appends a version and leaves earlier versions intact. Validation rejects empty task lists, duplicate ids, unknown or self dependencies, cycles, and any provider/preset combination this host cannot run.
+
+The catalog is manageable without leaving the conversation:
+
+- **`list` takes a filter** — `query` matches name, description, or id, and `include_archived` widens it. The Pipelines page's search box and "Show archived" toggle drive the same two filters over the route, so the client and the model agree on what "listed" means.
+- **`archive` retires a template instead of deleting it.** A recorded run names its template, so a removed row would leave that reference dangling; archiving keeps every version and every run readable, hides the template from `list` by default, and refuses both new runs and new versions until it is restored. It needs the same blocking confirmation a create does. `unarchive` restores it and asks nobody, because restoring access is never the risky direction.
+- **`update` changes metadata only** — name and description, keeping the id so every run stays linked. An empty `description` clears the field. The task graph is immutable per version: changing it is not an update but a new version, which is exactly the append path. A template the model would otherwise silently rename or retire is never touched without that review.
 
 `pipeline_run` — `start` / `get` / `list` / `abort`. `start` returns immediately with the run id; tasks keep running in the background, so the model polls `get` until the status is `succeeded`, `failed`, `aborted`, or `interrupted`. A task's `output` and `error` appear in the same result.
 
@@ -155,7 +167,7 @@ A task may carry its own runtime configuration — `agent`, `model`, `reasoning_
 
 ## State
 
-Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`, format v2, reading v1 rows), persisted as `$DSH_HOME/storages/dsh_pipeline_templates.json`, so they survive Sessions and are shared by every Session on the host. Deleting that file clears every template.
+Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`, format v3, reading v1 and v2 rows), persisted as `$DSH_HOME/storages/dsh_pipeline_templates.json`, so they survive Sessions and are shared by every Session on the host. v3 adds the lifecycle fields (`archived`, `updatedAt`), both optional, so an older row reads unchanged. Deleting that file clears every template — including archived ones, which is the one operation archiving cannot undo.
 
 A run records its **resolved per-task configuration** in its own `plugin:dsh-pipeline/run` record, so the run stays reproducible from its own log even after the template gains a newer version with different routing.
 
@@ -215,12 +227,13 @@ Layout is a pure function (`src/dag.ts`) shared by the host program and the bund
 
 - A **header entry** (`conversation.session.header.utilities`) shows the newest run's `done/total`, opens the panel, and carries a second button that jumps to the Pipelines page. It renders nothing until the Session has a run.
 - A **right-sidebar tab** ("Pipelines", `sidebarRightTabs` kind `pipeline`) lists this Session's runs newest first. Each run expands to its **DAG** plus one row per task with a status glyph, the task title, its duration, the error text, and the output behind a disclosure. Durations tick once a second while a run is running.
+- A **right-sidebar page type** ("Proposed pipeline", `sidebarRightTabs` kind `pipelinePreview`) draws the graph of a draft that is awaiting approval. It is opened by the **View graph** button on the review card, and it reads the draft over `/api/dsh-pipeline/preview/{sessionId}` because the draft is *staged*, not part of any catalog. A table reads well for a task list, but dependencies only make sense as a picture — so the card and this tab show the same draft in the two forms that suit them. The page polls while mounted, and says so plainly once the confirmation ends and the draft is gone.
 
-Session run state arrives through the `pipeline` Session projection, so no polling reaches the server. The Pipelines page reads the host catalog over HTTP.
+Session run state arrives through the `pipeline` Session projection, so no polling reaches the server. The Pipelines page reads the host catalog over HTTP; the preview tab is the one surface that reads volatile state, and only while a confirmation is open.
 
 ### Host routes
 
-One prefix carries the whole read-only catalog, registered on the Web carrier for the plugin's lifetime:
+One prefix carries every read route, registered on the Web carrier for the plugin's lifetime:
 
 | Route | Body |
 |---|---|
@@ -228,6 +241,7 @@ One prefix carries the whole read-only catalog, registered on the Web carrier fo
 | `GET /api/dsh-pipeline/templates/{id}` | that template and its runs |
 | `GET /api/dsh-pipeline/runs[?limit=N]` | the run catalog, newest first |
 | `GET /api/dsh-pipeline/runs/{id}` | that run and, when it still exists, its template |
+| `GET /api/dsh-pipeline/preview/{sessionId}` | the draft that Session's open confirmation is showing, or `null` |
 
 Requests are authenticated exactly like every other `/api` route, and no route writes. Creating a template and starting, polling, or aborting a run stay on the agent tools, which carry the calling Agent the run belongs to — so no browser surface can start work in someone else's Session.
 
@@ -252,7 +266,11 @@ dsh-pipeline is a port of harness_framework, but **only the scheduling core was 
 | **Instance list with a DAG per instance** | ✅ agent_dashboard | ✅ Pipelines page → Instances, live-state DAG |
 | **Runs visible across Sessions** | ✅ WebAPI + dashboard | ✅ host catalog (`dsh_pipeline_runs`) + one read-only `/api/dsh-pipeline` prefix |
 | **Per-task output in the UI** | ✅ task drawer + session timeline | ✅ output disclosure in the run detail and the Session panel |
-| **Create / start / abort from the browser** | ✅ control API and dialogs | ❌ agent tools only, by design |
+| **Create / start / abort from the browser** | ✅ control API and dialogs | ⚠️ agent tools only; the browser *approves* a create on the review card, but cannot author, start, or abort |
+| **Authoring validation before commit** | ✅ schema + DAG checks | ✅ path-qualified, all-at-once `preview`, plus a provider-capability check the run would otherwise hit |
+| **Template lifecycle (rename / retire)** | ✅ | ✅ in-place metadata edit, archive instead of delete (runs stay linked), archived templates refuse new runs and versions |
+| **Catalog search / filter** | ✅ | ✅ `query` + `include_archived` on the tool and the page |
+| **Human approval before a durable write** | ✅ dialogs | ✅ blocking review card; absence of a channel is a refusal |
 | **Version diff between template versions** | ✅ | ❌ all versions viewable, but not diffed |
 | **Task-scoped detail page (attempts, events, artifacts)** | ✅ | ❌ one DAG + one table per run |
 | Retry / Attempts | ✅ Watchdog | ❌ one shot, no retry |
@@ -303,9 +321,14 @@ All three were found by measurement; keep them when changing this code:
 
 - No retry, approval, output validation, failure rollback, pause/resume, or fan-in modes. A failed task skips its transitive dependents; that is the whole failure policy. See the capability comparison above for the full gap against harness_framework.
 - Tasks execute as child Sessions of the calling agent's root, with `delivery: 'caller'`: no completion notification reaches the model, so progress is poll-only.
+- - An archived template is out of the working set: `pipeline_run` `start` and `pipeline_template` `create` both fail with `PIPELINE_TEMPLATE_ARCHIVED` until it is unarchived. Runs recorded before the archive keep their history and stay readable.
 - A run that was still `running` when the process stopped reads back as `interrupted` from the tools. It never resumes; `abort` closes it by recording the remaining tasks as skipped and the run as `aborted`. The Session panel reads the projection, which carries no liveness, so such a run keeps showing as running there until `abort` records the terminal state.
-- Both browser surfaces are **read-only**: they show runs and task output but have no abort control and no link into a task's child Session.
+- The catalog surfaces are **read-only**: they show runs and task output but have no abort control and no link into a task's child Session. The single exception is the review card's **Create** button, which approves a template the agent already drafted — it cannot compose one.
+- The review card is the user-questions composer's, not this plugin's: the plugin only adds the **View graph** entry beside it, which is hidden on reviews another domain raised.
 - The DAG is a rendering, not an editor: nodes cannot be moved, and the layout is recomputed from `depends_on` alone. A template's version selected in the page is client-side state, so a reload returns to the current version.
+- The create confirmation depends on `ctx.userQuestions` (the `dsh-user-questions` service plus a connected client). In a headless deployment or a profile with no review UI, `create` **fails** rather than skipping the confirmation — deliberately: a template is durable host data, and a silent create is worse than a refusal.
+- A draft awaiting confirmation lives only in the memory of the process that opened the confirmation, staged per Session. A restart during the review loses the draft and the model must `preview` again; templates already committed are unaffected.
+- The preview's provider/preset capability check is a snapshot taken at create time. If a profile later unloads that provider, the template stays in the catalog and only fails at `pipeline_run`'s start check.
 - Task output shown on the Pipelines page is the catalog's clamped copy (8 000 characters); the untouched text is in the Session log.
 - `plugin:` records are best-effort across Session-format migrations; run history is not a durable audit log.
 - External providers (`acp`, `codex`, `claude-code`) only accept plain text in and out here. The only capability-based option passed is a task's `model`, through `agentOptions`, and only to providers that declare support; `outputSchema`, presets, and the remaining agent options are not passed.

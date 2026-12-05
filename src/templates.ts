@@ -6,7 +6,7 @@
 
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
-import type { TaskDefinition } from './types.ts'
+import type { TaskDefinition, TemplateFilter } from './types.ts'
 
 /** One task definition as stored. */
 export const taskDefinitionSchema = z.object({
@@ -49,6 +49,16 @@ export const templateRecordSchema = z.object({
   description: z.string().max(320).optional(),
   versions: z.array(templateVersionSchema).min(1),
   currentVersion: z.number().int().positive(),
+  /**
+   * Whether the template is retired from the catalog's working set.
+   *
+   * Archiving replaces deletion: a run's history references its template, and a
+   * vanished row would leave those references dangling. An archived template
+   * keeps every version, can be unarchived, and refuses to start.
+   */
+  archived: z.boolean().optional(),
+  /** Epoch milliseconds of the last metadata change, for the catalog's recency. */
+  updatedAt: z.number().optional(),
 }).strict()
 
 /** Stored template row. */
@@ -59,47 +69,213 @@ export type TemplateVersion = z.infer<typeof templateVersionSchema>
 /** The template catalog domain. */
 export const templatesDomain = defineDomain({
   name: 'dsh_pipeline_templates',
-  // 2: versions carry runtime defaults and tasks carry the extra knobs.
-  version: 2,
-  // v1 rows lack `defaults` and the new task fields, all of which are optional.
-  compatibleVersions: [1],
+  // 3: templates carry `archived` and `updatedAt`.
+  version: 3,
+  // v1 rows lack `defaults` and the new task fields; v1/v2 lack the lifecycle
+  // fields. All of them are optional, so older rows stay readable unchanged.
+  compatibleVersions: [1, 2],
   tables: { templates: domainTable<string, TemplateRecord>(templateRecordSchema) },
 })
 
+/** How many violations one graph check reports before it stops piling on. */
+export const VIOLATION_LIMIT = 40
+
+/**
+ * Format one zod issue as a dotted path into the submitted object.
+ *
+ * The path is what makes the message actionable: `tasks[2].depends_on[0]` tells
+ * the model which task to fix, while zod's bare message does not. A root issue
+ * (an empty path) is labelled with the submitted object's own name.
+ * @param prefix - the root label, e.g. `tasks`.
+ * @param issue - one issue from a failed `safeParse`.
+ * @returns the path-qualified message.
+ */
+export function issueMessage(prefix: string, issue: { path: readonly PropertyKey[]; message: string }): string {
+  let path = prefix
+  for (const key of issue.path) {
+    path += typeof key === 'number' ? `[${String(key)}]` : `.${String(key)}`
+  }
+  return `${path}: ${issue.message}`
+}
+
+/**
+ * Format every issue of a failed parse, path-qualified and capped.
+ * @param prefix - the root label of the parsed value.
+ * @param issues - the failure's issues, in walk order.
+ * @returns one message per issue.
+ */
+export function issueMessages(prefix: string, issues: readonly { path: readonly PropertyKey[]; message: string }[]): string[] {
+  return issues.slice(0, VIOLATION_LIMIT).map(issue => issueMessage(prefix, issue))
+}
+
 /**
  * Validate a task graph before it is committed.
+ *
+ * Every violation is reported, not just the first: a conversational authoring
+ * loop fixes a returned list in one revision instead of a dozen round trips.
  * @param tasks - the proposed task list.
- * @returns a description of the first violation, or undefined when the graph is sound.
+ * @returns path-qualified violations in walk order; empty when the graph is sound.
  */
-export function validateTemplate(tasks: readonly TaskDefinition[]): string | undefined {
-  if (tasks.length === 0) return 'a template needs at least one task'
+export function validateTemplate(tasks: readonly TaskDefinition[]): string[] {
+  if (tasks.length === 0) return ['tasks: a template needs at least one task']
+  const violations: string[] = []
   const byId = new Map<string, TaskDefinition>()
-  for (const task of tasks) {
-    if (byId.has(task.id)) return `duplicate task id "${task.id}"`
-    byId.set(task.id, task)
-  }
-  for (const task of tasks) {
-    for (const dependency of task.depends_on ?? []) {
-      if (dependency === task.id) return `task "${task.id}" depends on itself`
-      if (!byId.has(dependency)) return `task "${task.id}" depends on unknown task "${dependency}"`
+  const indexOf = new Map<string, number>()
+  tasks.forEach((task, index) => {
+    const previous = byId.get(task.id)
+    if (previous !== undefined) {
+      violations.push(`tasks[${String(index)}].id: duplicate task id "${task.id}" (already declared at tasks[${String(indexOf.get(task.id) ?? 0)}])`)
+      return
     }
-  }
+    byId.set(task.id, task)
+    indexOf.set(task.id, index)
+  })
+  tasks.forEach((task, index) => {
+    for (const [edge, dependency] of (task.depends_on ?? []).entries()) {
+      const where = `tasks[${String(index)}].depends_on[${String(edge)}]`
+      if (dependency === task.id) {
+        violations.push(`${where}: task "${task.id}" depends on itself`)
+        continue
+      }
+      if (!byId.has(dependency)) {
+        const hint = closestId(dependency, byId.keys())
+        violations.push(`${where}: unknown task "${dependency}"${hint === undefined ? '' : ` (did you mean "${hint}"?)`}`)
+      }
+    }
+  })
+  // Cycles are found once per strongly connected component head: reporting every
+  // node of a cycle would bury the other violations under near-identical lines.
   const marks = new Map<string, 'visiting' | 'done'>()
-  const visit = (id: string): string | undefined => {
+  const reported = new Set<string>()
+  const visit = (id: string, trail: string[]): void => {
     const mark = marks.get(id)
-    if (mark === 'done') return undefined
-    if (mark === 'visiting') return `dependency cycle through task "${id}"`
+    if (mark === 'done') return
+    if (mark === 'visiting') {
+      const cycle = [...trail.slice(trail.indexOf(id)), id]
+      const key = [...cycle].sort().join('\u0000')
+      if (!reported.has(key)) {
+        reported.add(key)
+        violations.push(`tasks: dependency cycle ${cycle.map(item => `"${item}"`).join(' → ')}`)
+      }
+      return
+    }
     marks.set(id, 'visiting')
     for (const dependency of byId.get(id)?.depends_on ?? []) {
-      const violation = visit(dependency)
-      if (violation !== undefined) return violation
+      if (byId.has(dependency)) visit(dependency, [...trail, id])
     }
     marks.set(id, 'done')
-    return undefined
   }
-  for (const task of tasks) {
-    const violation = visit(task.id)
-    if (violation !== undefined) return violation
+  for (const task of tasks) visit(task.id, [])
+  return violations.slice(0, VIOLATION_LIMIT)
+}
+
+/**
+ * Find the declared id closest to a misspelling, so a typo in `depends_on`
+ * becomes a suggestion rather than a hunt.
+ * @param unknown - the id that names no task.
+ * @param known - the declared ids.
+ * @returns the nearest id within edit distance 3, or undefined when none is close.
+ */
+function closestId(unknown: string, known: Iterable<string>): string | undefined {
+  let best: string | undefined
+  let bestDistance = 4
+  for (const candidate of known) {
+    const distance = editDistance(unknown.toLowerCase(), candidate.toLowerCase(), bestDistance)
+    if (distance < bestDistance) {
+      best = candidate
+      bestDistance = distance
+    }
   }
-  return undefined
+  return best
+}
+
+/**
+ * Levenshtein distance, abandoned once it exceeds the accepted budget.
+ * @param left - first string.
+ * @param right - second string.
+ * @param ceiling - distance above which the exact value no longer matters.
+ * @returns the distance, or a value greater than `ceiling` when it exceeds it.
+ */
+function editDistance(left: string, right: string, ceiling: number): number {
+  if (Math.abs(left.length - right.length) > ceiling) return ceiling + 1
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index)
+  for (let row = 1; row <= left.length; row += 1) {
+    const current = [row]
+    let rowBest = row
+    for (let column = 1; column <= right.length; column += 1) {
+      const substituted = (previous[column - 1] ?? 0) + (left[row - 1] === right[column - 1] ? 0 : 1)
+      const value = Math.min(substituted, (previous[column] ?? 0) + 1, (current[column - 1] ?? 0) + 1)
+      current.push(value)
+      rowBest = Math.min(rowBest, value)
+    }
+    if (rowBest > ceiling) return ceiling + 1
+    previous = current
+  }
+  return previous[right.length] ?? ceiling + 1
+}
+
+/**
+ * Whether one stored template belongs in a listing.
+ *
+ * Pulled out of the service so the rule is testable without a storage domain:
+ * archived templates are hidden by default, and the query is a case-insensitive
+ * substring over the three fields a user would search by.
+ * @param record - the stored template.
+ * @param filter - which templates the caller asked for.
+ * @returns whether the record matches.
+ */
+export function matchesFilter(record: TemplateRecord, filter: TemplateFilter): boolean {
+  if (filter.includeArchived !== true && record.archived === true) return false
+  const keyword = filter.query?.trim().toLowerCase() ?? ''
+  if (keyword === '') return true
+  return [record.name, record.description ?? '', record.id]
+    .some(value => value.toLowerCase().includes(keyword))
+}
+
+/**
+ * The newest version's commit time, used to order a listing.
+ * @param record - the stored template.
+ * @returns the latest `createdAt`, or 0 for a row with no versions.
+ */
+export function latestVersionAt(record: TemplateRecord): number {
+  let newest = 0
+  for (const version of record.versions) if (version.createdAt > newest) newest = version.createdAt
+  return newest
+}
+
+/**
+ * Build the row an append (or a first version) stores.
+ *
+ * An append starts from the stored row rather than a blank one: a draft that
+ * names only `tasks` must not silently drop the description an earlier version
+ * carried, and must not lose the archive flag or the id every run refers to.
+ * Only the fields the request actually sets are overwritten.
+ * @param existing - the stored row, absent when this is a new template.
+ * @param input - the validated create input.
+ * @param newId - the id a new template takes; ignored for an append.
+ * @param now - the write time, injected so the result is deterministic in tests.
+ * @returns the complete record to store.
+ */
+export function buildTemplateRecord(
+  existing: TemplateRecord | undefined,
+  input: { name: string; description?: string | undefined; tasks: TaskDefinition[]; defaults?: TemplateVersion['defaults'] },
+  newId: string,
+  now: number,
+): TemplateRecord {
+  const version = existing === undefined ? 1 : existing.currentVersion + 1
+  const description = input.description ?? existing?.description
+  return {
+    ...existing ?? {},
+    id: existing?.id ?? newId,
+    name: input.name,
+    ...description === undefined ? {} : { description },
+    versions: [...(existing?.versions ?? []), {
+      version,
+      tasks: input.tasks,
+      createdAt: now,
+      ...input.defaults === undefined ? {} : { defaults: input.defaults },
+    }],
+    currentVersion: version,
+    updatedAt: now,
+  }
 }

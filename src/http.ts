@@ -17,6 +17,7 @@ import type { Context } from '@deepseek-ai/cordis'
 // Registers the `ctx.webServer` Context member; imported for its declaration merge only.
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { PipelineService } from './index.ts'
+import type { StagedPreview } from './preview.ts'
 import { DEFAULT_RUN_PAGE } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
 import type { TemplateView } from './types.ts'
@@ -27,6 +28,8 @@ export const API_PREFIX = '/api/dsh-pipeline'
 export const RUNS_ROUTE = `${API_PREFIX}/runs`
 /** Template catalog: every template version; `/{id}` for one template. */
 export const TEMPLATES_ROUTE = `${API_PREFIX}/templates`
+/** The draft one Session's blocking confirmation is showing; `/{sessionId}`. */
+export const PREVIEW_ROUTE = `${API_PREFIX}/preview`
 
 /** One listed run, as the browser consumes it. */
 export interface RunsPayload {
@@ -50,6 +53,11 @@ export interface TemplateDetailPayload {
 /** Everything one run detail view needs. */
 export interface RunDetailPayload {
   run: RunIndexRecord
+}
+
+/** The draft under review by one Session's blocking confirmation. */
+export interface PreviewPayload {
+  preview: StagedPreview | null
 }
 
 /** Headers every catalog answer carries: never cache a live catalog. */
@@ -131,7 +139,17 @@ export async function handleCatalogRequest(pipelines: PipelineService, request: 
 
   if (collection === 'templates') {
     if (id === undefined) {
-      return json({ templates: pipelines.listTemplates() } satisfies TemplatesPayload)
+      // The page's search box and "show archived" toggle are local filters over
+      // one read, but the query reaches the Host too: a catalog can outgrow what
+      // a client should pull, and the filter is cheap on the side that owns it.
+      const query = url.searchParams.get('q')
+      const includeArchived = url.searchParams.get('archived')
+      return json({
+        templates: pipelines.listTemplates({
+          ...query === null || query.trim() === '' ? {} : { query },
+          ...includeArchived === null ? {} : { includeArchived: includeArchived === 'true' || includeArchived === '1' },
+        }),
+      } satisfies TemplatesPayload)
     }
     const template = pipelines.findTemplate(id)
     if (template === undefined) return json({ error: `unknown pipeline template "${id}"` }, 404)
@@ -141,6 +159,13 @@ export async function handleCatalogRequest(pipelines: PipelineService, request: 
       // The effective-config view needs the bottom layer of the cascade.
       defaults: { defaultProvider: pipelines.runtimeDefaults().defaultProvider },
     } satisfies TemplateDetailPayload)
+  }
+
+  if (collection === 'preview') {
+    if (id === undefined) return json({ error: 'not found' }, 404)
+    // Nothing under review is a normal answer, not a 404: the panel polls this
+    // while a confirmation is pending and must be able to see it end.
+    return json({ preview: pipelines.getStagedPreview(id) ?? null } satisfies PreviewPayload)
   }
 
   return json({ error: 'not found' }, 404)

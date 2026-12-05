@@ -30,6 +30,27 @@ export interface WorkflowsPageProps {
   openSession: (sessionId: string) => void
 }
 
+/**
+ * Props of the pending-confirmation preview body.
+ *
+ * The tab is Session-scoped, so the body knows which Session's staged draft to
+ * draw without the opener passing it.
+ */
+export interface PreviewPanelProps {
+  t: Translate
+  sessionId: string
+}
+
+/**
+ * Props injected into the plan-review action row.
+ *
+ * The review names the plan under review; `openPreview` opens the graph of the
+ * staged draft beside the conversation.
+ */
+export interface PlanReviewActionInjected {
+  openPreview: () => void
+}
+
 /** The subset of the browser plugin context this bundle registers through. */
 export interface ClientContext {
   effect: (body: () => () => void, label: string) => void

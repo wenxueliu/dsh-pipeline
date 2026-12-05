@@ -1321,3 +1321,102 @@
 }
 
 .dsh-pipeline-linkInline:hover { text-decoration: underline; }
+
+/* ---------------------------------------------------------------- *
+ * Pending-confirmation preview: the graph of a draft under review.  *
+ * ---------------------------------------------------------------- */
+
+.dsh-pipeline-previewHead {
+  margin: 0 0 10px;
+}
+
+.dsh-pipeline-previewTitle {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dsh-pipeline-previewMeta {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.dsh-pipeline-previewDescription {
+  margin: 6px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* The graph is a proposal, not a result: say so without competing with it. */
+.dsh-pipeline-previewNote {
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--dsw-alias-border-l2);
+  border-radius: 4px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* The review card's optional graph opener, beside the plan-mode entry. */
+.dsh-pipeline-reviewAction {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  padding: 3px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .dsh-pipeline-reviewAction:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.dsh-pipeline-reviewAction:focus-visible {
+  outline: 2px solid var(--dsw-alias-border-primary);
+  outline-offset: 1px;
+}
+
+/* ------------------------------------------------------------ *
+ * Catalog filtering and the archived state of a template card.  *
+ * ------------------------------------------------------------ */
+
+.dsh-pipeline-toggle {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dsh-pipeline-toggle input {
+  margin: 0;
+  accent-color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+/* Archived is a state, not an error: muted, but never the danger colour. */
+.dsh-pipeline-cardBadge--archived {
+  border-color: var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.dsh-pipeline-cardBadge--archived::before {
+  content: '⊘';
+  margin-right: 3px;
+}

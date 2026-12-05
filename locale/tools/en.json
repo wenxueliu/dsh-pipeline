@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Pipeline tools",
-    "description": "The two tools the agent uses to drive pipelines: pipeline_template creates and versions task graphs, pipeline_run starts a run, polls its status, lists runs, and aborts one."
+    "description": "The two tools an agent drives pipelines with: pipeline_template validates a task graph in two steps (preview, then create behind a blocking confirmation) and manages renaming, archiving, and unarchiving; pipeline_run starts, polls, lists, aborts, and deletes runs."
   }
 }

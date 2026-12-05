@@ -140,19 +140,45 @@ describe('TemplatesView', () => {
     expect(container.querySelectorAll('.dsh-pipeline-miniNode')).toHaveLength(3)
   })
 
-  it('offers a search box that filters the cards', async () => {
+  it('sends the search term to the Host, which does the filtering', async () => {
+    // The catalog can outgrow what a client should pull, so the box is a Host
+    // query rather than a filter over an already-fetched list.
     catalog.fetchTemplates.mockResolvedValue(templates)
     const container = await mount(
       <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
     )
+    expect(catalog.fetchTemplates).toHaveBeenLastCalledWith({ query: '', includeArchived: false })
+
     const input = container.querySelector('input[type="search"]') as HTMLInputElement
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
     await act(async () => {
       setter?.call(input, 'zzz-no-match')
       input.dispatchEvent(new Event('input', { bubbles: true }))
+      // The debounce is 250 ms; advancing past it is what makes the read happen.
+      await new Promise(resolve => setTimeout(resolve, 300))
+    })
+    expect(catalog.fetchTemplates).toHaveBeenLastCalledWith({ query: 'zzz-no-match', includeArchived: false })
+  })
+
+  it('asks the Host for archived templates when the toggle is set', async () => {
+    catalog.fetchTemplates.mockResolvedValue(templates)
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    const toggle = container.querySelector('.dsh-pipeline-toggle input') as HTMLInputElement
+    await act(async () => {
+      toggle.click()
       await Promise.resolve()
     })
-    expect(container.querySelectorAll('.dsh-pipeline-card')).toHaveLength(0)
+    expect(catalog.fetchTemplates).toHaveBeenLastCalledWith({ query: '', includeArchived: true })
+  })
+
+  it('marks an archived template and explains an empty filtered list', async () => {
+    catalog.fetchTemplates.mockResolvedValue([{ ...templates[0]!, archived: true }])
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    expect(container.textContent).toContain(en['templates.archived'])
   })
 
   it('opens a template detail with its DAG and task table', async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { API_PREFIX, handleCatalogRequest, registerRoutes, RUNS_ROUTE, TEMPLATES_ROUTE } from '../src/http.ts'
+import { API_PREFIX, handleCatalogRequest, PREVIEW_ROUTE, registerRoutes, RUNS_ROUTE, TEMPLATES_ROUTE } from '../src/http.ts'
 import type { PipelineService } from '../src/index.ts'
 import type { RunIndexRecord } from '../src/run-index.ts'
 import type { TemplateView } from '../src/types.ts'
@@ -15,6 +15,13 @@ const template: TemplateView = {
     { version: 1, tasks: [{ id: 'research', do: 'Research' }] },
     { version: 2, tasks: [{ id: 'research', do: 'Research' }, { id: 'draft', do: 'Draft', depends_on: ['research'] }] },
   ],
+}
+
+const staged = {
+  previewId: 'prev-1',
+  stagedAt: 1_796_000_000_000,
+  draft: { name: 'tech-article', tasks: [{ id: 'research', do: 'Research' }] },
+  target: { version: 1 },
 }
 
 const run: RunIndexRecord = {
@@ -44,6 +51,7 @@ function harness(overrides: Partial<PipelineService> = {}) {
     getIndexedRun: (id: string) => (id === run.runId ? run : undefined),
     findTemplate: (id: string) => (id === template.id ? template : undefined),
     runtimeDefaults: () => ({ defaultProvider: 'spawn', maxConcurrentTasks: 4, taskTimeoutMs: 1_000 }),
+    getStagedPreview: (sessionId: string) => (sessionId === 'session-1' ? staged : undefined),
     ...overrides,
   } as unknown as PipelineService
   const ctx = {
@@ -112,6 +120,23 @@ describe('handleCatalogRequest', () => {
       .toEqual({ template, runs: [run], defaults: { defaultProvider: 'spawn' } })
   })
 
+  it('serves the draft one Session is confirming', async () => {
+    expect(await handleCatalogRequest(service, get(`${PREVIEW_ROUTE}/session-1`)).then(response => response.json()))
+      .toEqual({ preview: staged })
+  })
+
+  it('answers null, not 404, while no confirmation is pending', async () => {
+    // The preview tab polls this route, so "nothing under review" is a normal
+    // answer rather than a failure it would report as an error.
+    const response = await handleCatalogRequest(service, get(`${PREVIEW_ROUTE}/session-2`))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ preview: null })
+  })
+
+  it('needs a Session id to name a preview', async () => {
+    expect((await handleCatalogRequest(service, get(PREVIEW_ROUTE))).status).toBe(404)
+  })
+
   it('filters a template detail to that template’s runs', async () => {
     const other = { ...run, runId: 'run-2', templateId: 'tpl-other' }
     const { service: two } = harness({ listIndexedRuns: (() => [run, other]) as never })
@@ -157,5 +182,36 @@ describe('run detail carries the container', () => {
     const body = await handleCatalogRequest(harness().service, get(`${RUNS_ROUTE}/${run.runId}`))
       .then(response => response.json()) as { run: { containerSessionId?: string } }
     expect(body.run.containerSessionId).toBeUndefined()
+  })
+})
+
+describe('template catalog filters', () => {
+  /** A service double that records the filter the route passed down. */
+  function filtered(): { service: PipelineService; seen: unknown[] } {
+    const seen: unknown[] = []
+    const { service } = harness({
+      listTemplates: ((filter: unknown) => { seen.push(filter); return [template] }) as never,
+    })
+    return { service, seen }
+  }
+
+  it('passes a search term down as a query', async () => {
+    const { service, seen } = filtered()
+    await handleCatalogRequest(service, get(`${TEMPLATES_ROUTE}?q=article`))
+    expect(seen).toEqual([{ query: 'article' }])
+  })
+
+  it('passes the archive flag down only when it is set', async () => {
+    const { service, seen } = filtered()
+    await handleCatalogRequest(service, get(`${TEMPLATES_ROUTE}?archived=true`))
+    await handleCatalogRequest(service, get(`${TEMPLATES_ROUTE}?archived=1`))
+    await handleCatalogRequest(service, get(`${TEMPLATES_ROUTE}?archived=false`))
+    expect(seen).toEqual([{ includeArchived: true }, { includeArchived: true }, { includeArchived: false }])
+  })
+
+  it('sends no filter for a blank query', async () => {
+    const { service, seen } = filtered()
+    await handleCatalogRequest(service, get(`${TEMPLATES_ROUTE}?q=%20%20`))
+    expect(seen).toEqual([{}])
   })
 })

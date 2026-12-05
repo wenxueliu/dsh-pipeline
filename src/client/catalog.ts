@@ -95,12 +95,20 @@ export async function fetchRuns(signal?: AbortSignal): Promise<IndexedRunView[]>
 }
 
 /**
+ * @param options - a search term and whether to include archived templates.
  * @param signal - abort signal.
- * @returns every template with all of its versions.
+ * @returns the matching templates with all of their versions, newest change first.
  * @throws {@link CatalogError} when the payload is not a template catalog.
  */
-export async function fetchTemplates(signal?: AbortSignal): Promise<TemplateSummaryView[]> {
-  const templates = readTemplateCatalog(await getJson('templates', signal))
+export async function fetchTemplates(
+  options: { query?: string | undefined; includeArchived?: boolean | undefined } = {},
+  signal?: AbortSignal,
+): Promise<TemplateSummaryView[]> {
+  const params = new URLSearchParams()
+  if (options.query !== undefined && options.query.trim() !== '') params.set('q', options.query.trim())
+  if (options.includeArchived === true) params.set('archived', 'true')
+  const suffix = params.size === 0 ? '' : `?${params.toString()}`
+  const templates = readTemplateCatalog(await getJson(`templates${suffix}`, signal))
   if (templates === undefined) throw new CatalogError('template catalog had an unexpected shape', 0)
   return templates
 }

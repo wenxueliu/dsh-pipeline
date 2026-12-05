@@ -47,6 +47,10 @@ export const en = {
 
   // Templates list
   'templates.count': '{n} templates',
+  'templates.showArchived': 'Show archived',
+  'templates.archived': 'Archived',
+  'templates.noMatch': 'No template matches this filter.',
+  'templates.noMatchHint': 'Clear the search box, or tick “Show archived” to include retired templates.',
   'templates.empty': 'No templates yet.',
   'templates.emptyHint': 'Ask the agent to create one, for example “Create a pipeline that researches a topic, drafts an article, then reviews it, and run it now.”',
   'templates.search': 'Search templates',
@@ -178,6 +182,16 @@ export const en = {
   'config.layerOrder.template': 'Template defaults — the version\'s `defaults` block, shared by every node.',
   'config.layerOrder.task': 'Task override — a node\'s own agent / model / reasoningEffort / maxTokens / agentPreset.',
   'config.layerOrder.run': 'Run override — pipeline_run\'s `agent` moves every node onto one provider.',
+  // Pending-confirmation preview
+  'preview.title': 'Proposed pipeline',
+  'preview.loading': 'Reading the proposed pipeline…',
+  'preview.failed': 'Could not read the proposed pipeline.',
+  'preview.empty': 'No pipeline is awaiting confirmation.',
+  'preview.emptyHint': 'This tab draws the graph of a pipeline draft while the agent asks you to approve it.',
+  'preview.newTemplate': 'Creates a new template.',
+  'preview.appendVersion': 'Adds version {version} to a template that currently serves v{current}.',
+  'preview.pending': 'Nothing is written yet: this graph is the draft under review.',
+  'preview.openGraph': 'View graph',
 } as const
 
 /** One key of the namespace. */
@@ -221,6 +235,10 @@ export const zh: Record<PipelineKey, string> = {
   'workflows.readOnly': '本页只读：创建模板、启动/轮询/中止运行都通过对话让智能体去做。',
 
   'templates.count': '{n} 个模板',
+  'templates.showArchived': '显示已归档',
+  'templates.archived': '已归档',
+  'templates.noMatch': '没有模板符合这个筛选条件。',
+  'templates.noMatchHint': '清空搜索框，或勾选“显示已归档”把已停用的模板也列出来。',
   'templates.empty': '还没有模板。',
   'templates.emptyHint': '在对话里让智能体建一个，例如“建一条流水线：先调研某个主题，再写一篇文章，最后评审，然后马上跑一遍”。',
   'templates.search': '搜索模板',
@@ -350,6 +368,17 @@ export const zh: Record<PipelineKey, string> = {
   'config.layerOrder.template': '模板默认 —— 该版本的 `defaults` 块，所有节点共享。',
   'config.layerOrder.task': '节点覆盖 —— 节点自己的 agent / model / reasoningEffort / maxTokens / agentPreset。',
   'config.layerOrder.run': '运行覆盖 —— pipeline_run 的 `agent` 会把一次运行的所有节点换到同一个 provider。',
+
+  // 待确认预览
+  'preview.title': '待建流水线',
+  'preview.loading': '正在读取待建的流水线…',
+  'preview.failed': '无法读取待建的流水线。',
+  'preview.empty': '当前没有等待确认的流水线。',
+  'preview.emptyHint': '当智能体请你确认一条流水线时，这个标签页会画出它的任务图。',
+  'preview.newTemplate': '将新建一个模板。',
+  'preview.appendVersion': '将给当前为 v{current} 的模板追加版本 {version}。',
+  'preview.pending': '还没有写入任何内容：这张图就是待确认的草案。',
+  'preview.openGraph': '查看任务图',
 }
 
 /**

@@ -10,6 +10,8 @@ import type { ClientContext } from './contract.ts'
 import { en, NS, zh } from './locales.ts'
 import { PipelineButton } from './PipelineButton.tsx'
 import { PipelinePanel } from './PipelinePanel.tsx'
+import { PreviewPanel } from './PreviewPanel.tsx'
+import { ReviewAction } from './ReviewAction.tsx'
 import styles from './styles.css'
 import { WorkflowsIcon } from './WorkflowsIcon.tsx'
 import { WorkflowsPage } from './WorkflowsPage.tsx'
@@ -27,6 +29,10 @@ const GUIDE_ORDER = 50
 const WORKFLOWS_PANEL = 'workflows'
 /** Sidebar order for the Pipelines entry, beside the host's own global panels. */
 const WORKFLOWS_ORDER = 20
+/** Page kind of the pending-confirmation graph: opened from the review card. */
+const PREVIEW_KIND = 'pipelinePreview'
+/** Identity of the preview page type; also its body and title registration key. */
+const PREVIEW_ID = 'dsh-pipeline/preview'
 
 /**
  * Register the panel, its tab type, the header entry, and the Pipelines page.
@@ -71,6 +77,32 @@ export function apply(ctx: ClientContext): void {
       openCatalog: () => { ctx.get('layout')?.selectPanel?.(WORKFLOWS_PANEL) },
     }),
   }, PipelineButton)), 'dsh-pipeline: header entry')
+
+  // Pending-confirmation graph: a page type rather than a resource, because the
+  // draft it draws is staged per Session and named by no address.
+  ctx.effect(() => ctx.sidebarRightTabs.register({
+    id: PREVIEW_ID,
+    kind: PREVIEW_KIND,
+    priority: 'extension',
+    title: () => t('preview.title'),
+  }), 'dsh-pipeline: preview tab type')
+  ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+    name: 'sidebar.right.pane.tab',
+    key: PREVIEW_ID,
+    locale: NS,
+  }, PreviewPanel)), 'dsh-pipeline: preview body')
+  // The review card's extra action: opens the graph of the draft being approved.
+  ctx.effect(() => ctx.slots.inject('conversation.plan-review.actions', () => ctx.slots.register({
+    name: 'conversation.plan-review.actions',
+    id: PREVIEW_ID,
+    order: 20,
+    locale: NS,
+    inject: () => ({
+      // A page open takes no parameters, so the body reads which Session's draft
+      // to draw from its own Session scope.
+      openPreview: () => { ctx.sidebarRight.openTab(PREVIEW_KIND) },
+    }),
+  }, ReviewAction)), 'dsh-pipeline: preview action')
 
   // Pipelines page: a first-class sidebar panel, not a Session surface.
   ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({

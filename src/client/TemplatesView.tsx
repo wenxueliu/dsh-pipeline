@@ -7,7 +7,7 @@
  * @module dsh-pipeline/client/TemplatesView
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { IconSearchOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { fetchTemplateDetail, fetchTemplates } from './catalog.ts'
 import type { Translate } from './contract.ts'
@@ -46,16 +46,17 @@ export function TemplatesView({ t, locale, openRun, openSession, initialTemplate
   const [state, setState] = useState<CatalogState>({ status: 'loading' })
   const [refreshing, setRefreshing] = useState(false)
   const [query, setQuery] = useState('')
+  const [showArchived, setShowArchived] = useState(false)
   const [selected, setSelected] = useState<string | undefined>(initialTemplateId)
 
   // A later navigation (another run, another template) must move an already
   // mounted view, not only the first one.
   useEffect(() => { setSelected(initialTemplateId) }, [initialTemplateId])
 
-  const load = useCallback(async (initial: boolean) => {
+  const load = useCallback(async (initial: boolean, search: string, archived: boolean) => {
     if (!initial) setRefreshing(true)
     try {
-      setState({ status: 'ready', templates: await fetchTemplates() })
+      setState({ status: 'ready', templates: await fetchTemplates({ query: search, includeArchived: archived }) })
     } catch (error: unknown) {
       setState(previous => previous.status === 'ready' ? previous : {
         status: 'failed',
@@ -66,16 +67,21 @@ export function TemplatesView({ t, locale, openRun, openSession, initialTemplate
     }
   }, [])
 
-  useEffect(() => { void load(true) }, [load])
+  // The search box and the archive toggle are Host filters, so the read carries
+  // them. The debounce keeps a keystroke from being one request, but the first
+  // read — and every toggle — must be immediate, so the page is never stuck on
+  // "loading" waiting for a timer that has nothing to coalesce.
+  useEffect(() => {
+    const immediate = query === ''
+    if (immediate) {
+      void load(true, query, showArchived)
+      return undefined
+    }
+    const timer = setTimeout(() => { void load(true, query, showArchived) }, 250)
+    return () => { clearTimeout(timer) }
+  }, [load, query, showArchived])
 
   const templates = state.status === 'ready' ? state.templates : []
-  const filtered = useMemo(() => {
-    const keyword = query.trim().toLowerCase()
-    if (keyword === '') return templates
-    return templates.filter(template =>
-      [template.name, template.description ?? '', template.id]
-        .some(value => value.toLowerCase().includes(keyword)))
-  }, [templates, query])
 
   if (selected !== undefined) {
     return (
@@ -97,7 +103,7 @@ export function TemplatesView({ t, locale, openRun, openSession, initialTemplate
       actions={(
         <>
           {state.status === 'ready' ? <span className="dsh-pipeline-pageCount">{fill(t('templates.count'), { n: templates.length })}</span> : null}
-          <button type="button" className="dsh-pipeline-refresh" disabled={refreshing} onClick={() => { void load(false) }}>
+          <button type="button" className="dsh-pipeline-refresh" disabled={refreshing} onClick={() => { void load(false, query, showArchived) }}>
             {refreshing ? t('workflows.refreshing') : t('workflows.refresh')}
           </button>
         </>
@@ -115,21 +121,28 @@ export function TemplatesView({ t, locale, openRun, openSession, initialTemplate
             onChange={event => { setQuery(event.target.value) }}
           />
         </label>
+        <label className="dsh-pipeline-toggle">
+          <input
+            type="checkbox"
+            checked={showArchived}
+            onChange={event => { setShowArchived(event.target.checked) }}
+          />
+          {t('templates.showArchived')}
+        </label>
       </div>
 
       {state.status === 'loading' ? <p className="dsh-pipeline-pageNote">{t('workflows.loading')}</p> : null}
       {state.status === 'failed'
-        ? <Notice message={`${t('workflows.failed')} ${state.message}`} onRetry={() => { void load(false) }} retryLabel={t('workflows.retry')} />
+        ? <Notice message={`${t('workflows.failed')} ${state.message}`} onRetry={() => { void load(false, query, showArchived) }} retryLabel={t('workflows.retry')} />
         : null}
       {state.status === 'ready' && templates.length === 0
-        ? <EmptyState title={t('templates.empty')} hint={t('templates.emptyHint')} />
-        : null}
-      {state.status === 'ready' && templates.length > 0 && filtered.length === 0
-        ? <EmptyState title={t('templates.empty')} />
+        ? query !== '' || showArchived
+          ? <EmptyState title={t('templates.noMatch')} hint={t('templates.noMatchHint')} />
+          : <EmptyState title={t('templates.empty')} hint={t('templates.emptyHint')} />
         : null}
 
       <ul className="dsh-pipeline-cards">
-        {filtered.map(template => {
+        {templates.map(template => {
           const version = template.versions.find(item => item.version === template.currentVersion)
             ?? template.versions[template.versions.length - 1]
           return (
@@ -137,6 +150,9 @@ export function TemplatesView({ t, locale, openRun, openSession, initialTemplate
               <button type="button" className="dsh-pipeline-cardBody" onClick={() => { setSelected(template.id) }}>
                 <span className="dsh-pipeline-cardHead">
                   <span className="dsh-pipeline-cardTitle">{template.name}</span>
+                  {template.archived === true
+                    ? <span className="dsh-pipeline-cardBadge dsh-pipeline-cardBadge--archived">{t('templates.archived')}</span>
+                    : null}
                   <span className="dsh-pipeline-cardBadge">{fill(t('templates.currentVersion'), { version: template.currentVersion })}</span>
                 </span>
                 <span className="dsh-pipeline-cardId">{template.id}</span>

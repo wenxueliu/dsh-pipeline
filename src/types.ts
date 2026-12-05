@@ -63,6 +63,16 @@ export type TemplateView = {
   description?: string | undefined
   currentVersion: number
   versions: TemplateVersionView[]
+  /** Whether the template is retired: it refuses new runs and can be unarchived. */
+  archived?: boolean | undefined
+}
+
+/** Which templates a listing returns. */
+export type TemplateFilter = {
+  /** Include archived templates; they are hidden by default. */
+  includeArchived?: boolean | undefined
+  /** Case-insensitive substring matched against name, description, and id. */
+  query?: string | undefined
 }
 
 /** One task as read back from the session log. */

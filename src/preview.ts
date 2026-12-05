@@ -1,0 +1,192 @@
+/**
+ * Conversational template authoring: the draft a proposal is checked as, the
+ * inspection a preview returns, and the summary the confirmation card shows.
+ *
+ * Authoring is a multi-turn conversation, so the check has to tell the model
+ * *everything* wrong with a proposal at once: `tasks[2].depends_on[0]: unknown
+ * task "reserch" (did you mean "research"?)`. The rendered markdown and the
+ * staged draft are what the blocking confirmation then shows the user, so the
+ * two halves of the loop read the same normalized object.
+ * @module dsh-pipeline/preview
+ */
+
+import type { TaskDefaultsView, TaskDefinition } from './types.ts'
+
+/** A proposed template version, before anything is written. */
+export interface TemplateDraft {
+  name: string
+  description?: string | undefined
+  tasks: TaskDefinition[]
+  defaults?: TaskDefaultsView | undefined
+  /** Set when the draft appends a version instead of creating a template. */
+  templateId?: string | undefined
+}
+
+/** What one version line says about the version the draft would become. */
+export interface DraftTarget {
+  /** Template the draft appends to; absent for a new template. */
+  templateId?: string | undefined
+  /** Version number the draft would be committed as. */
+  version: number
+  /** Version the catalog currently serves; absent for a new template. */
+  currentVersion?: number | undefined
+}
+
+/** The result of checking a proposed template without writing it. */
+export interface TemplateInspection {
+  /** Blocking problems, path-qualified; empty means the draft could be committed. */
+  violations: string[]
+  /**
+   * Non-blocking notes worth showing before the user approves, such as a graph
+   * whose tasks all start at once. They never block a commit.
+   */
+  warnings: string[]
+  /** Normalized draft; present only when {@link violations} is empty. */
+  draft?: TemplateDraft | undefined
+  /** Where the draft would land, for the preview header; present only when it parses. */
+  target?: DraftTarget | undefined
+  /** Human-readable summary, as markdown; empty when nothing could be read. */
+  markdown: string
+}
+
+/** One staged draft, as the browser's graph preview reads it. */
+export interface StagedPreview {
+  previewId: string
+  /** Epoch milliseconds the draft was staged. */
+  stagedAt: number
+  draft: TemplateDraft
+  target: DraftTarget
+}
+
+/**
+ * Render the confirmation card's body: the version it would become, a table of
+ * tasks, and the edges as arrows.
+ *
+ * Plan review shows the first line as its title and the first paragraph as its
+ * description, so the heading names the pipeline and the paragraph carries the
+ * version line.
+ * @param draft - the normalized draft.
+ * @param target - where the draft would land.
+ * @param warnings - non-blocking notes to append.
+ * @returns the markdown body, starting with a `#` heading.
+ */
+export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, warnings: readonly string[] = []): string {
+  const lines: string[] = []
+  lines.push(`# Pipeline “${escapeInline(draft.name)}”`)
+  const versionLine = target.templateId === undefined
+    ? 'Creates a new template.'
+    : `Adds version ${String(target.version)} to template \`${target.templateId}\`${target.currentVersion === undefined ? '' : `, which currently serves v${String(target.currentVersion)}`}. Version ${String(target.version)} becomes the one new runs use; earlier versions stay as they are.`
+  lines.push(versionLine)
+  if (draft.description !== undefined && draft.description !== '') {
+    lines.push('')
+    lines.push(escapeInline(draft.description))
+  }
+  lines.push('')
+  lines.push('| # | Task | Depends on | Runs on | Expected output |')
+  lines.push('|---|---|---|---|---|')
+  draft.tasks.forEach((task, index) => {
+    const runsOn = [task.agent, task.model].filter((value): value is string => value !== undefined).join(' / ')
+    const row = [
+      String(index + 1),
+      `\`${task.id}\`: ${escapeCell(task.do.split('\n', 1)[0] ?? '')}`,
+      task.depends_on === undefined || task.depends_on.length === 0 ? '—' : task.depends_on.map(id => `\`${id}\``).join(', '),
+      runsOn === '' ? 'template default' : runsOn,
+      task.output === undefined || task.output === '' ? '—' : escapeCell(task.output),
+    ]
+    lines.push(`| ${row.join(' | ')} |`)
+  })
+  const edges = edgesOf(draft.tasks)
+  if (edges.length > 0) {
+    lines.push('')
+    lines.push(`**Execution order.** ${edges}`)
+  }
+  if (draft.defaults !== undefined) {
+    const shared = describeDefaults(draft.defaults)
+    if (shared !== '') {
+      lines.push('')
+      lines.push(`**Template defaults.** ${shared}`)
+    }
+  }
+  if (warnings.length > 0) {
+    lines.push('')
+    lines.push('**Before you approve:**')
+    for (const warning of warnings) lines.push(`- ${escapeInline(warning)}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Render the same draft as a graph: one arrow chain per dependency.
+ * @param tasks - the draft's tasks.
+ * @returns every edge joined by commas, or an empty string for a graph with no edges.
+ */
+function edgesOf(tasks: readonly TaskDefinition[]): string {
+  const edges: string[] = []
+  for (const task of tasks) {
+    for (const dependency of task.depends_on ?? []) edges.push(`\`${dependency}\` → \`${task.id}\``)
+  }
+  return edges.join(', ')
+}
+
+/**
+ * @param defaults - a version's shared configuration.
+ * @returns a one-line description of the fields it sets.
+ */
+function describeDefaults(defaults: TaskDefaultsView): string {
+  const parts: string[] = []
+  if (defaults.provider !== undefined) parts.push(`provider \`${defaults.provider}\``)
+  if (defaults.model !== undefined) parts.push(`model \`${defaults.model}\``)
+  if (defaults.reasoningEffort !== undefined) parts.push(`reasoning effort \`${defaults.reasoningEffort}\``)
+  if (defaults.maxTokens !== undefined) parts.push(`max tokens \`${String(defaults.maxTokens)}\``)
+  if (defaults.agentPreset !== undefined) parts.push(`agent preset \`${defaults.agentPreset}\``)
+  return parts.join(', ')
+}
+
+/**
+ * Keep one task's text on one table row.
+ * @param value - arbitrary task text.
+ * @returns the text with newlines and pipes neutralized.
+ */
+function escapeCell(value: string): string {
+  return value.replaceAll('|', '\\|').replaceAll('\n', ' ').trim()
+}
+
+/**
+ * Escape the characters that would break a single inline markdown run.
+ * @param value - arbitrary text.
+ * @returns the text with backticks and pipes neutralized.
+ */
+function escapeInline(value: string): string {
+  return value.replaceAll('`', "'").replaceAll('|', '\\|').trim()
+}
+
+/**
+ * Note a graph whose tasks all start at once.
+ *
+ * A template with no edges is legal, but it is rarely what the user meant: every
+ * task starts immediately and the run's concurrency cap becomes the real
+ * schedule. Saying so before approval is cheaper than a surprising run.
+ * @param tasks - the draft's tasks.
+ * @returns the warning, or undefined when at least one edge exists.
+ */
+export function parallelWarning(tasks: readonly TaskDefinition[]): string | undefined {
+  if (tasks.length < 2) return undefined
+  const hasEdge = tasks.some(task => (task.depends_on ?? []).length > 0)
+  return hasEdge
+    ? undefined
+    : `none of the ${String(tasks.length)} tasks depends on another, so they all start at once and run in parallel.`
+}
+
+/**
+ * Note tasks that ask for a child Session with no stated artifact.
+ *
+ * `output` is guidance for the child, never a contract, so its absence is a
+ * quality hint rather than an error.
+ * @param tasks - the draft's tasks.
+ * @returns one warning naming those tasks, or undefined when every task states one.
+ */
+export function outputWarning(tasks: readonly TaskDefinition[]): string | undefined {
+  const missing = tasks.filter(task => task.output === undefined || task.output.trim() === '').map(task => task.id)
+  if (missing.length === 0 || missing.length === tasks.length) return undefined
+  return `no expected output for ${missing.map(id => `\`${id}\``).join(', ')}; a downstream task that reads their output has no hint about its shape.`
+}

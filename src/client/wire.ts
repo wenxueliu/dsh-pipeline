@@ -96,6 +96,8 @@ export interface TemplateSummaryView {
   description?: string
   currentVersion: number
   versions: TemplateVersionView[]
+  /** Whether the template is retired: it refuses new runs until unarchived. */
+  archived?: boolean
 }
 
 /** One task's resolved child configuration, as a run recorded it. */
@@ -155,6 +157,26 @@ export interface TemplateDetailView {
 /** One run detail payload: the run the catalog recorded. */
 export interface RunDetailView {
   run: IndexedRunView
+}
+
+/** The draft one Session's blocking confirmation is showing. */
+export interface StagedPreviewView {
+  previewId: string
+  /** Epoch milliseconds the draft was staged. */
+  stagedAt: number
+  draft: {
+    name: string
+    description?: string
+    tasks: TaskDefinitionView[]
+  }
+  target: {
+    /** Version the draft would be committed as. */
+    version: number
+    /** Template the draft appends to; absent for a new template. */
+    templateId?: string
+    /** Version the catalog currently serves; absent for a new template. */
+    currentVersion?: number
+  }
 }
 
 const TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'in_progress', 'done', 'failed', 'skipped'])
@@ -439,6 +461,7 @@ export function readTemplate(value: unknown): TemplateSummaryView | undefined {
     currentVersion,
     versions,
     ...description === undefined ? {} : { description },
+    ...value.archived === true ? { archived: true } : {},
   }
 }
 
