@@ -9,12 +9,13 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { IconSearchOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import { fetchRunDetail, fetchRuns } from './catalog.ts'
+import { fetchRunDetail, fetchRuns, fetchTemplateDetail } from './catalog.ts'
 import type { Translate } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
-import type { IndexedRunView, RunStatus, TaskConfigView } from './wire.ts'
+import type { IndexedRunView, RunStatus, TaskConfigView, TemplateVersionView } from './wire.ts'
+import { TaskView } from './TaskView.tsx'
 import { EmptyState, Notice, PageFrame, elapsed, progressOf, runStatusLabel, when } from './ui.tsx'
 
 /** Props of the runs tab. */
@@ -23,6 +24,10 @@ export interface RunsViewProps {
   locale: string | undefined
   /** Open the session that owns a run. */
   openSession: (sessionId: string) => void
+  /** Open one run's detail; used to jump from a run back to its template and return. */
+  openRun?: ((runId: string) => void) | undefined
+  /** Open the template a run came from. */
+  openTemplate: (templateId: string) => void
   /** Run selected before this tab mounted, when the page was opened from elsewhere. */
   initialRunId?: string | undefined
 }
@@ -41,7 +46,7 @@ type StatusFilter = 'all' | RunStatus
  * @param props - translator, locale, navigation callbacks, and an optional run to open.
  * @returns the list or one run's detail.
  */
-export function RunsView({ t, locale, openSession, initialRunId }: RunsViewProps) {
+export function RunsView({ t, locale, openSession, openTemplate, initialRunId }: RunsViewProps) {
   const [state, setState] = useState<CatalogState>({ status: 'loading' })
   const [refreshing, setRefreshing] = useState(false)
   const [query, setQuery] = useState('')
@@ -94,6 +99,7 @@ export function RunsView({ t, locale, openSession, initialRunId }: RunsViewProps
         runId={selected}
         onBack={() => { setSelected(undefined) }}
         openSession={openSession}
+        openTemplate={openTemplate}
       />
     )
   }
@@ -177,8 +183,15 @@ export function RunsView({ t, locale, openSession, initialRunId }: RunsViewProps
                       </button>
                     </td>
                     <td>
-                      <span className="dsh-pipeline-strong">{run.templateName}</span>
-                      <span className="dsh-pipeline-tag">{fill(t('templates.version'), { version: run.templateVersion })}</span>
+                      <button
+                        type="button"
+                        className="dsh-pipeline-link dsh-pipeline-linkInline"
+                        title={t('runs.openTemplate')}
+                        onClick={() => { openTemplate(run.templateId) }}
+                      >
+                        <span className="dsh-pipeline-strong">{run.templateName}</span>
+                        <span className="dsh-pipeline-tag">{fill(t('templates.version'), { version: run.templateVersion })}</span>
+                      </button>
                     </td>
                     <td><span className="dsh-pipeline-status" data-status={run.status}>{runStatusLabel(t, run.status)}</span></td>
                     <td>
@@ -218,6 +231,7 @@ export interface RunDetailViewProps {
   runId: string
   onBack: () => void
   openSession: (sessionId: string) => void
+  openTemplate: (templateId: string) => void
 }
 
 /** Loaded detail state. */
@@ -232,10 +246,11 @@ type DetailState =
  * @param props - run id and navigation callbacks.
  * @returns the detail view.
  */
-function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewProps) {
+function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate }: RunDetailViewProps) {
   const [detail, setDetail] = useState<IndexedRunView | undefined>(undefined)
   const [state, setState] = useState<DetailState>({ status: 'loading' })
   const [taskId, setTaskId] = useState<string | undefined>(undefined)
+  const [version, setVersion] = useState<TemplateVersionView | undefined>(undefined)
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -253,6 +268,22 @@ function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewP
       })
     return () => { controller.abort() }
   }, [runId])
+
+  // The task detail shows the instruction the node was authored with, which lives
+  // on the template version rather than on the run. Fetch it separately and
+  // tolerate its absence: a deleted template must not break the run view.
+  const templateId = detail?.templateId
+  const templateVersion = detail?.templateVersion
+  useEffect(() => {
+    if (templateId === undefined || templateVersion === undefined) return
+    const controller = new AbortController()
+    fetchTemplateDetail(templateId, controller.signal)
+      .then(result => {
+        setVersion(result.template.versions.find(item => item.version === templateVersion))
+      })
+      .catch(() => { setVersion(undefined) })
+    return () => { controller.abort() }
+  }, [templateId, templateVersion])
 
   const live = detail?.status === 'running'
   useEffect(() => {
@@ -280,6 +311,32 @@ function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewP
   const { done, total } = progressOf(detail)
   const graphTasks = runGraph(detail, t)
   const params = detail.params === undefined ? undefined : describeParams(detail.params)
+  const selectedTask = detail.tasks.find(task => task.id === taskId)
+
+  // One node selected shows its detail in place of the graph: the graph is how you
+  // pick a node, so keeping both would only push the detail below the fold.
+  if (selectedTask !== undefined) {
+    return (
+      <PageFrame
+        title={`${detail.templateName} · ${fill(t('templates.version'), { version: detail.templateVersion })}`}
+        subtitle={`${detail.runId} · ${when(detail.startedAt, locale)}`}
+        actions={back}
+        foot={t('workflows.readOnly')}
+      >
+        <TaskView
+          t={t}
+          locale={locale}
+          run={detail}
+          task={selectedTask}
+          version={version}
+          onBack={() => { setTaskId(undefined) }}
+          onSelectTask={setTaskId}
+          openSession={openSession}
+          openTemplate={openTemplate}
+        />
+      </PageFrame>
+    )
+  }
 
   return (
     <PageFrame
@@ -287,6 +344,9 @@ function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewP
       subtitle={`${detail.runId} · ${when(detail.startedAt, locale)}`}
       actions={(
         <>
+          <button type="button" className="dsh-pipeline-refresh" onClick={() => { openTemplate(detail.templateId) }}>
+            {t('runs.openTemplate')}
+          </button>
           <button type="button" className="dsh-pipeline-refresh" onClick={() => { openSession(detail.sessionId) }}>
             {t('runs.openSession')}
           </button>
@@ -310,8 +370,15 @@ function RunDetailView({ t, locale, runId, onBack, openSession }: RunDetailViewP
         </div>
         <div>
           <dt>{t('runs.colTemplate')}</dt>
-          <dd className="dsh-pipeline-mono">
-            {detail.templateName} {fill(t('templates.version'), { version: detail.templateVersion })}
+          <dd>
+            <button
+              type="button"
+              className="dsh-pipeline-link dsh-pipeline-linkInline dsh-pipeline-mono"
+              title={t('runs.openTemplate')}
+              onClick={() => { openTemplate(detail.templateId) }}
+            >
+              {detail.templateName} {fill(t('templates.version'), { version: detail.templateVersion })}
+            </button>
           </dd>
         </div>
         <div>

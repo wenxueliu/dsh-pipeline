@@ -46,6 +46,12 @@ export const indexedTaskSchema = z.object({
   agentPreset: z.string().max(80).optional(),
   output: z.string().optional(),
   error: z.string().optional(),
+  /** Child Session that ran this task, once its activation published. */
+  childSessionId: z.string().min(1).optional(),
+  /** Epoch milliseconds the task started; absent in rows written before v4. */
+  startedAt: z.number().optional(),
+  /** Epoch milliseconds the task reached a terminal state. */
+  endedAt: z.number().optional(),
 }).strict()
 
 /** One run as the catalog carries it. */
@@ -73,10 +79,10 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 3,
-  // v1 rows lack the graph fields and v2 rows lack the resolved config; the
-  // schema declares both optional, so older rows stay readable.
-  compatibleVersions: [1, 2],
+  version: 4,
+  // v1 rows lack the graph fields, v2 rows lack the resolved config, and v3 rows
+  // lack per-task timing; the schema declares all of them optional.
+  compatibleVersions: [1, 2, 3],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
@@ -89,6 +95,9 @@ export interface IndexTaskChange {
   readonly status: IndexedTask['status']
   readonly error?: string | undefined
   readonly output?: string | undefined
+  readonly childSessionId?: string | undefined
+  /** When the transition happened, used to derive a task's start and end. */
+  readonly at: number
 }
 
 /**
@@ -114,14 +123,23 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
   const output = clampIndexedText(change.output)
   return {
     ...record,
-    tasks: record.tasks.map(task => task.id !== change.taskId
-      ? task
-      : {
+    tasks: record.tasks.map(task => {
+      if (task.id !== change.taskId) return task
+      // Time is derived from the transitions rather than reported by the
+      // scheduler, so a task's span is whatever its own records say.
+      const startedAt = task.startedAt ?? (change.status === 'in_progress' ? change.at : undefined)
+      const settled = change.status === 'done' || change.status === 'failed' || change.status === 'skipped'
+      const endedAt = settled ? change.at : task.endedAt
+      return {
         ...task,
         status: change.status,
         ...output === undefined ? {} : { output },
         ...change.error === undefined ? {} : { error: change.error },
-      }),
+        ...change.childSessionId === undefined ? {} : { childSessionId: change.childSessionId },
+        ...startedAt === undefined ? {} : { startedAt },
+        ...endedAt === undefined ? {} : { endedAt },
+      }
+    }),
   }
 }
 

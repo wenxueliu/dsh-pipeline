@@ -23,11 +23,19 @@ type PageTab = 'templates' | 'runs'
 export function WorkflowsPage({ t, openSession }: WorkflowsPageProps) {
   const [tab, setTab] = useState<PageTab>('templates')
   const [pinnedRun, setPinnedRun] = useState<string | undefined>(undefined)
+  const [pinnedTemplate, setPinnedTemplate] = useState<string | undefined>(undefined)
   const locale = typeof navigator === 'undefined' ? undefined : navigator.language
 
   const openRun = (runId: string) => {
     setPinnedRun(runId)
     setTab('runs')
+  }
+
+  // A run names the template it came from; following that link has to land on the
+  // template's own detail view, not merely on the list.
+  const openTemplate = (templateId: string) => {
+    setPinnedTemplate(templateId)
+    setTab('templates')
   }
 
   return (
@@ -38,7 +46,10 @@ export function WorkflowsPage({ t, openSession }: WorkflowsPageProps) {
           className="dsh-pipeline-tab"
           aria-selected={tab === 'templates'}
           role="tab"
-          onClick={() => { setTab('templates') }}
+          onClick={() => {
+            setTab('templates')
+            setPinnedTemplate(undefined)
+          }}
         >
           {t('workflows.tabTemplates')}
         </button>
@@ -56,8 +67,25 @@ export function WorkflowsPage({ t, openSession }: WorkflowsPageProps) {
         </button>
       </nav>
       {tab === 'templates'
-        ? <TemplatesView t={t} locale={locale} openRun={openRun} openSession={openSession} />
-        : <RunsView t={t} locale={locale} openSession={openSession} initialRunId={pinnedRun} />}
+        ? (
+          <TemplatesView
+            t={t}
+            locale={locale}
+            openRun={openRun}
+            openSession={openSession}
+            initialTemplateId={pinnedTemplate}
+          />
+        )
+        : (
+          <RunsView
+            t={t}
+            locale={locale}
+            openSession={openSession}
+            openRun={openRun}
+            openTemplate={openTemplate}
+            initialRunId={pinnedRun}
+          />
+        )}
     </div>
   )
 }

@@ -68,23 +68,23 @@ describe('foldTaskChange', () => {
   }))
 
   it('applies a burst of transitions in order without losing an earlier one', () => {
-    const afterResearch = foldTaskChange(base, { taskId: 'research', status: 'done' })
-    const afterDraft = foldTaskChange(afterResearch, { taskId: 'draft', status: 'done' })
+    const afterResearch = foldTaskChange(base, { taskId: 'research', status: 'done', at: 1 })
+    const afterDraft = foldTaskChange(afterResearch, { taskId: 'draft', status: 'done', at: 2 })
     expect(afterDraft.tasks.map(task => task.status)).toEqual(['done', 'done'])
   })
 
   it('keeps a title when the transition carries none', () => {
-    const next = foldTaskChange(base, { taskId: 'research', status: 'failed', error: 'boom' })
+    const next = foldTaskChange(base, { taskId: 'research', status: 'failed', error: 'boom', at: 1 })
     expect(next.tasks[0]).toMatchObject({ id: 'research', status: 'failed', title: 'Research', error: 'boom' })
   })
 
   it('leaves tasks the transition does not name untouched', () => {
-    const next = foldTaskChange(base, { taskId: 'research', status: 'done' })
+    const next = foldTaskChange(base, { taskId: 'research', status: 'done', at: 1 })
     expect(next.tasks[1]).toEqual(base.tasks[1])
   })
 
   it('does not mutate the input row', () => {
-    foldTaskChange(base, { taskId: 'research', status: 'done' })
+    foldTaskChange(base, { taskId: 'research', status: 'done', at: 1 })
     expect(base.tasks[0]?.status).toBe('in_progress')
   })
 })
@@ -108,5 +108,52 @@ describe('repairLoadedRun', () => {
   it('leaves a terminal row as the same reference', () => {
     const stored = runIndexSchema.parse(run('run-1'))
     expect(repairLoadedRun(stored, Date.now())).toBe(stored)
+  })
+})
+
+describe('task timing and child session in the catalog', () => {
+  const base = runIndexSchema.parse(run('run-1', {
+    status: 'running',
+    tasks: [{ id: 'a', status: 'pending' }, { id: 'b', status: 'pending' }],
+  }))
+
+  it('stamps the start when a task turns in_progress', () => {
+    const next = foldTaskChange(base, { taskId: 'a', status: 'in_progress', at: 1_000 })
+    expect(next.tasks[0]).toMatchObject({ status: 'in_progress', startedAt: 1_000 })
+    expect(next.tasks[0]?.endedAt).toBeUndefined()
+  })
+
+  it('keeps the first start across later transitions', () => {
+    const started = foldTaskChange(base, { taskId: 'a', status: 'in_progress', at: 1_000 })
+    const done = foldTaskChange(started, { taskId: 'a', status: 'done', at: 5_000 })
+    expect(done.tasks[0]).toMatchObject({ startedAt: 1_000, endedAt: 5_000 })
+  })
+
+  it('records the end for every terminal status', () => {
+    for (const status of ['done', 'failed', 'skipped'] as const) {
+      const next = foldTaskChange(base, { taskId: 'a', status, at: 2_000 })
+      expect(next.tasks[0]?.endedAt).toBe(2_000)
+    }
+  })
+
+  it('stores the child session the activation published', () => {
+    const next = foldTaskChange(base, {
+      taskId: 'a',
+      status: 'in_progress',
+      at: 1_000,
+      childSessionId: 'session-child',
+    })
+    expect(next.tasks[0]?.childSessionId).toBe('session-child')
+  })
+
+  it('leaves other tasks timing untouched', () => {
+    const next = foldTaskChange(base, { taskId: 'a', status: 'in_progress', at: 1_000 })
+    expect(next.tasks[1]).toEqual(base.tasks[1])
+  })
+
+  it('reads a row written before timing existed', () => {
+    const legacy = runIndexSchema.parse(run('run-2', { tasks: [{ id: 'a', status: 'done' }] }))
+    expect(legacy.tasks[0]?.startedAt).toBeUndefined()
+    expect(legacy.tasks[0]?.childSessionId).toBeUndefined()
   })
 })

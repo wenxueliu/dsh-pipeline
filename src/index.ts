@@ -462,7 +462,9 @@ export class PipelineService extends Service {
    * @param transition - the task state that just changed.
    */
   private updateIndexTask(runId: string, transition: TaskTransition): void {
-    this.applyIndex(runId, record => foldTaskChange(record, transition))
+    // The transition carries no clock of its own; the catalog derives each task's
+    // span from when its records arrived.
+    this.applyIndex(runId, record => foldTaskChange(record, { ...transition, at: Date.now() }))
   }
 
   /**

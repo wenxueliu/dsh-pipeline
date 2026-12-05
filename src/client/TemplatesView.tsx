@@ -13,6 +13,7 @@ import { fetchTemplateDetail, fetchTemplates } from './catalog.ts'
 import type { Translate } from './contract.ts'
 import { ConfigView } from './ConfigView.tsx'
 import { DagGraph } from './DagGraph.tsx'
+import { DiffView } from './DiffView.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
 import type { IndexedRunView, TemplateSummaryView, TemplateVersionView } from './wire.ts'
@@ -26,6 +27,8 @@ export interface TemplatesViewProps {
   openRun: (runId: string) => void
   /** Open the session that owns a run. */
   openSession: (sessionId: string) => void
+  /** Template to open directly, when navigation arrived from a run. */
+  initialTemplateId?: string | undefined
 }
 
 /** Loaded catalog state. */
@@ -39,11 +42,15 @@ type CatalogState =
  * @param props - translator, locale, and navigation callbacks.
  * @returns the catalog or, once a template is selected, its DAG.
  */
-export function TemplatesView({ t, locale, openRun, openSession }: TemplatesViewProps) {
+export function TemplatesView({ t, locale, openRun, openSession, initialTemplateId }: TemplatesViewProps) {
   const [state, setState] = useState<CatalogState>({ status: 'loading' })
   const [refreshing, setRefreshing] = useState(false)
   const [query, setQuery] = useState('')
-  const [selected, setSelected] = useState<string | undefined>(undefined)
+  const [selected, setSelected] = useState<string | undefined>(initialTemplateId)
+
+  // A later navigation (another run, another template) must move an already
+  // mounted view, not only the first one.
+  useEffect(() => { setSelected(initialTemplateId) }, [initialTemplateId])
 
   const load = useCallback(async (initial: boolean) => {
     if (!initial) setRefreshing(true)
@@ -205,7 +212,7 @@ type DetailState =
 function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSession }: TemplateDetailViewProps) {
   const [state, setState] = useState<DetailState>({ status: 'loading' })
   const [version, setVersion] = useState<number | undefined>(undefined)
-  const [view, setView] = useState<'graph' | 'config'>('graph')
+  const [view, setView] = useState<'graph' | 'config' | 'diff'>('graph')
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -321,6 +328,15 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
         >
           {t('config.tab')}
         </button>
+        <button
+          type="button"
+          className="dsh-pipeline-tab"
+          role="tab"
+          aria-selected={view === 'diff'}
+          onClick={() => { setView('diff') }}
+        >
+          {t('diff.tab')}
+        </button>
       </nav>
 
       {view === 'graph'
@@ -338,7 +354,9 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
             />
           </section>
         )
-        : <ConfigView t={t} template={template} version={selectedVersion} defaultProvider={defaultProvider} />}
+        : view === 'config'
+          ? <ConfigView t={t} template={template} version={selectedVersion} defaultProvider={defaultProvider} />
+          : <DiffView t={t} versions={template.versions} current={current} />}
 
       <section className="dsh-pipeline-section">
         <header className="dsh-pipeline-sectionHead">

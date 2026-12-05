@@ -1151,3 +1151,173 @@
   font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
   font-size: 10px;
 }
+
+/* ---- Version diff ------------------------------------------------------ */
+
+.dsh-pipeline-diff {
+  display: flex;
+  flex-direction: column;
+}
+
+.dsh-pipeline-diffPicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+.dsh-pipeline-diffPicker select {
+  padding: 4px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+}
+
+.dsh-pipeline-diffArrow {
+  color: var(--dsw-alias-label-quaternary);
+  font-size: 12px;
+}
+
+.dsh-pipeline-diffCounts {
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  font-size: 11px;
+}
+
+.dsh-pipeline-diffList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dsh-pipeline-diffItem {
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-left-width: 3px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.dsh-pipeline-diffItem[data-kind='added'] { border-left-color: var(--dsw-alias-state-success-primary); }
+.dsh-pipeline-diffItem[data-kind='removed'] { border-left-color: var(--dsw-alias-state-error-primary); }
+.dsh-pipeline-diffItem[data-kind='changed'] { border-left-color: var(--dsw-alias-state-business-primary); }
+
+.dsh-pipeline-diffItemHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dsh-pipeline-diffBadge {
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.dsh-pipeline-diffBadge[data-kind='added'] { color: var(--dsw-alias-state-success-primary); }
+.dsh-pipeline-diffBadge[data-kind='removed'] { color: var(--dsw-alias-state-error-primary); }
+.dsh-pipeline-diffBadge[data-kind='changed'] { color: var(--dsw-alias-state-business-primary); }
+
+.dsh-pipeline-diffFields {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+}
+
+.dsh-pipeline-diffField {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+}
+
+.dsh-pipeline-diffFieldName {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.dsh-pipeline-diffBefore,
+.dsh-pipeline-diffAfter {
+  overflow: hidden;
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsh-pipeline-diffBefore {
+  color: var(--dsw-alias-state-error-primary);
+  text-decoration: line-through;
+  text-decoration-color: var(--dsw-alias-border-l2);
+}
+
+.dsh-pipeline-diffAfter { color: var(--dsw-alias-state-success-primary); }
+
+/* ---- Task detail ------------------------------------------------------- */
+
+.dsh-pipeline-taskDetail {
+  display: flex;
+  flex-direction: column;
+}
+
+.dsh-pipeline-taskHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.dsh-pipeline-taskHeadMain { min-width: 0; }
+
+.dsh-pipeline-taskHeadTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dsh-pipeline-taskHeadId {
+  margin: 2px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.dsh-pipeline-taskHeadActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsh-pipeline-taskDeps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsh-pipeline-versionChip[data-missing='true'] {
+  border-style: dashed;
+  color: var(--dsw-alias-state-error-primary);
+  cursor: default;
+}
+
+.dsh-pipeline-linkInline {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.dsh-pipeline-linkInline:hover { text-decoration: underline; }

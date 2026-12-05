@@ -1,0 +1,256 @@
+/**
+ * Task detail: one node of one run, in full.
+ *
+ * A run's table answers "what happened across the graph"; this view answers
+ * "what happened to this node" — its runtime, its span, its instruction from the
+ * template version, its recorded output or error, and a way into the child Session
+ * that did the work.
+ *
+ * It reads only what the run recorded, plus the template version for the
+ * instruction. Nothing here is inferred: a field the catalog did not record shows
+ * as unset rather than being reconstructed.
+ * @module dsh-pipeline/client/TaskView
+ */
+
+import type { Translate } from './contract.ts'
+import { fill } from './locales.ts'
+import type { IndexedRunView, IndexedTaskView, TemplateVersionView, TaskConfigView } from './wire.ts'
+import { elapsed, runStatusLabel } from './ui.tsx'
+
+/** Props of the task detail view. */
+export interface TaskViewProps {
+  t: Translate
+  locale: string | undefined
+  run: IndexedRunView
+  task: IndexedTaskView
+  /** The template version this run executed, when the template still exists. */
+  version: TemplateVersionView | undefined
+  onBack: () => void
+  /** Move to another task of the same run. */
+  onSelectTask: (taskId: string) => void
+  openSession: (sessionId: string) => void
+  openTemplate: (templateId: string) => void
+}
+
+/**
+ * Render one task's detail.
+ * @param props - the run, the task, and the navigation callbacks.
+ * @returns the detail panel.
+ */
+export function TaskView({
+  t,
+  locale,
+  run,
+  task,
+  version,
+  onBack,
+  onSelectTask,
+  openSession,
+  openTemplate,
+}: TaskViewProps) {
+  const config = run.config?.[task.id]
+  const instruction = version?.tasks.find(item => item.id === task.id)
+  const siblings = run.tasks
+  const index = siblings.findIndex(item => item.id === task.id)
+  const previous = index > 0 ? siblings[index - 1] : undefined
+  const next = index >= 0 ? siblings[index + 1] : undefined
+  const span = task.startedAt === undefined
+    ? undefined
+    : elapsed(t, task.startedAt, task.endedAt, task.status === 'in_progress', Date.now())
+
+  return (
+    <section className="dsh-pipeline-taskDetail" aria-label={task.id}>
+      <header className="dsh-pipeline-taskHead">
+        <div className="dsh-pipeline-taskHeadMain">
+          <h2 className="dsh-pipeline-taskHeadTitle">{task.title ?? task.id}</h2>
+          <p className="dsh-pipeline-taskHeadId dsh-pipeline-mono">{task.id}</p>
+        </div>
+        <div className="dsh-pipeline-taskHeadActions">
+          {previous === undefined
+            ? null
+            : (
+              <button type="button" className="dsh-pipeline-refresh" onClick={() => { onSelectTask(previous.id) }}>
+                ← {t('task.previous')}
+              </button>
+            )}
+          {next === undefined
+            ? null
+            : (
+              <button type="button" className="dsh-pipeline-refresh" onClick={() => { onSelectTask(next.id) }}>
+                {t('task.next')} →
+              </button>
+            )}
+          <button type="button" className="dsh-pipeline-refresh" onClick={onBack}>{t('task.backToRun')}</button>
+        </div>
+      </header>
+
+      <dl className="dsh-pipeline-facts">
+        <div>
+          <dt>{t('runs.colStatus')}</dt>
+          <dd><span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span></dd>
+        </div>
+        <div>
+          <dt>{t('task.duration')}</dt>
+          <dd className="dsh-pipeline-mono">{span ?? '—'}</dd>
+        </div>
+        <div>
+          <dt>{t('task.started')}</dt>
+          <dd className="dsh-pipeline-mono">{task.startedAt === undefined ? '—' : when(task.startedAt, locale)}</dd>
+        </div>
+        <div>
+          <dt>{t('task.childSession')}</dt>
+          <dd>
+            {task.childSessionId === undefined
+              ? <span className="dsh-pipeline-configUnset">—</span>
+              : (
+                <button
+                  type="button"
+                  className="dsh-pipeline-link dsh-pipeline-linkInline dsh-pipeline-mono"
+                  title={t('runs.openSession')}
+                  onClick={() => { openSession(task.childSessionId as string) }}
+                >
+                  {task.childSessionId}
+                </button>
+              )}
+          </dd>
+        </div>
+      </dl>
+
+      <section className="dsh-pipeline-section">
+        <header className="dsh-pipeline-sectionHead">
+          <h2 className="dsh-pipeline-sectionTitle">{t('task.runtime')}</h2>
+          <p className="dsh-pipeline-sectionHint">{t('task.runtimeHint')}</p>
+        </header>
+        <RuntimeFacts config={config} task={task} t={t} />
+      </section>
+
+      <section className="dsh-pipeline-section">
+        <header className="dsh-pipeline-sectionHead">
+          <h2 className="dsh-pipeline-sectionTitle">{t('task.instruction')}</h2>
+          {instruction === undefined ? null : (
+            <button
+              type="button"
+              className="dsh-pipeline-refresh"
+              onClick={() => { openTemplate(run.templateId) }}
+            >
+              {fill(t('task.fromTemplate'), { template: run.templateName, version: run.templateVersion })}
+            </button>
+          )}
+        </header>
+        {instruction === undefined
+          ? <p className="dsh-pipeline-pageNote">{t('task.noInstruction')}</p>
+          : (
+            <>
+              <pre className="dsh-pipeline-pre">{instruction.do}</pre>
+              {instruction.output === undefined
+                ? null
+                : <p className="dsh-pipeline-dagAsideMeta">{t('task.expectedOutput')}: {instruction.output}</p>}
+            </>
+          )}
+      </section>
+
+      <section className="dsh-pipeline-section">
+        <header className="dsh-pipeline-sectionHead">
+          <h2 className="dsh-pipeline-sectionTitle">{t('task.dependencies')}</h2>
+        </header>
+        {task.dependsOn.length === 0
+          ? <p className="dsh-pipeline-pageNote">{t('dag.noDependencies')}</p>
+          : (
+            <div className="dsh-pipeline-taskDeps">
+              {task.dependsOn.map(dependency => {
+                const known = siblings.some(item => item.id === dependency)
+                return known
+                  ? (
+                    <button
+                      key={dependency}
+                      type="button"
+                      className="dsh-pipeline-versionChip"
+                      onClick={() => { onSelectTask(dependency) }}
+                    >
+                      {dependency}
+                    </button>
+                  )
+                  : <span key={dependency} className="dsh-pipeline-versionChip" data-missing="true">{dependency}</span>
+              })}
+            </div>
+          )}
+      </section>
+
+      <section className="dsh-pipeline-section">
+        <header className="dsh-pipeline-sectionHead">
+          <h2 className="dsh-pipeline-sectionTitle">{task.error === undefined ? t('task.output') : t('task.errorTitle')}</h2>
+        </header>
+        {task.error === undefined ? null : (
+          <p className="dsh-pipeline-error dsh-pipeline-errorCell">{task.error}</p>
+        )}
+        {task.output === undefined
+          ? (
+            task.error === undefined
+              ? <p className="dsh-pipeline-pageNote">{t('task.noOutput')}</p>
+              : null
+          )
+          : <pre className="dsh-pipeline-pre">{task.output}</pre>}
+      </section>
+
+      <p className="dsh-pipeline-pageFoot">
+        {runStatusLabel(t, run.status)} · {run.templateName}{' '}
+        {fill(t('templates.version'), { version: run.templateVersion })} · {run.runId}
+      </p>
+    </section>
+  )
+}
+
+/**
+ * Show the runtime a task started with, field by field.
+ * @param props - the recorded config, the catalog task, and the translator.
+ * @returns a definition list, or the "not recorded" note.
+ */
+function RuntimeFacts({ config, task, t }: { config: TaskConfigView | undefined; task: IndexedTaskView; t: Translate }) {
+  const provider = config?.provider ?? task.agent
+  if (provider === undefined) return <p className="dsh-pipeline-pageNote">{t('task.runtimeUnrecorded')}</p>
+  // Resolve each field first, then decide whether it has a row: mixing `??` into a
+  // spread's ternary binds the whole conditional, which silently drops rows.
+  const model = config?.model ?? task.model
+  const preset = config?.agentPreset ?? task.agentPreset
+  const rows: Array<{ label: string; value: string }> = [
+    { label: t('task.field.provider'), value: provider },
+    ...model === undefined ? [] : [{ label: t('task.field.model'), value: model }],
+    ...config?.reasoningEffort === undefined
+      ? []
+      : [{ label: t('task.field.reasoningEffort'), value: config.reasoningEffort }],
+    ...config?.maxTokens === undefined
+      ? []
+      : [{ label: t('task.field.maxTokens'), value: String(config.maxTokens) }],
+    ...preset === undefined ? [] : [{ label: t('task.field.agentPreset'), value: preset }],
+  ]
+  return (
+    <dl className="dsh-pipeline-facts">
+      {rows.map(row => (
+        <div key={row.label}>
+          <dt>{row.label}</dt>
+          <dd className="dsh-pipeline-mono">{row.value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+/**
+ * @param value - epoch milliseconds.
+ * @param locale - browser locale.
+ * @returns local date and time, seconds included.
+ */
+function when(value: number, locale: string | undefined): string {
+  try {
+    return new Date(value).toLocaleString(locale, {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+  } catch {
+    return new Date(value).toISOString()
+  }
+}

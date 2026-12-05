@@ -201,7 +201,7 @@ describe('RunsView', () => {
   it('lists runs with progress, filter chips, and a meter', async () => {
     catalog.fetchRuns.mockResolvedValue([run])
     const container = await mount(
-      <RunsView t={t} locale="en" openSession={() => undefined} />,
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} />,
     )
     const text = container.textContent ?? ''
     expect(text).toContain('run-1')
@@ -215,7 +215,7 @@ describe('RunsView', () => {
   it('filters by status', async () => {
     catalog.fetchRuns.mockResolvedValue([run])
     const container = await mount(
-      <RunsView t={t} locale="en" openSession={() => undefined} />,
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} />,
     )
     const succeeded = [...container.querySelectorAll('.dsh-pipeline-chip')]
       .find(chip => chip.textContent === en['run.status.succeeded']) as HTMLElement
@@ -227,7 +227,7 @@ describe('RunsView', () => {
     catalog.fetchRuns.mockResolvedValue([run])
     catalog.fetchRunDetail.mockResolvedValue({ run, template: templates[0] })
     const container = await mount(
-      <RunsView t={t} locale="en" openSession={() => undefined} />,
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} />,
     )
     const open = [...container.querySelectorAll('button')]
       .find(button => button.textContent === en['runs.open']) as HTMLButtonElement
@@ -247,7 +247,7 @@ describe('RunsView', () => {
     const missing = Object.assign(new Error('gone'), { status: 404 })
     catalog.fetchRunDetail.mockRejectedValue(missing)
     const container = await mount(
-      <RunsView t={t} locale="en" openSession={() => undefined} initialRunId="run-1" />,
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId="run-1" />,
     )
     await act(async () => { await Promise.resolve() })
     expect(container.textContent).toContain(en['runs.notFound'])
@@ -256,7 +256,7 @@ describe('RunsView', () => {
   it('shows the empty state on an empty host', async () => {
     catalog.fetchRuns.mockResolvedValue([])
     const container = await mount(
-      <RunsView t={t} locale="en" openSession={() => undefined} />,
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} />,
     )
     expect(container.textContent).toContain(en['runs.empty'])
   })
@@ -280,7 +280,7 @@ describe('localized copy', () => {
     })
     expect(templatesPage.textContent).not.toMatch(/\{\w+\}/u)
 
-    const runsPage = await mount(<RunsView t={t} locale="en" openSession={() => undefined} />)
+    const runsPage = await mount(<RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} />)
     expect(runsPage.textContent).not.toMatch(/\{\w+\}/u)
     await act(async () => {
       const open = [...runsPage.querySelectorAll('button')]
@@ -423,9 +423,9 @@ describe('run detail runtime configuration', () => {
 
   const openDetail = async (row: IndexedRunView) => {
     catalog.fetchRuns.mockResolvedValue([row])
-    catalog.fetchRunDetail.mockResolvedValue({ run: row, template: templates[0] })
+    catalog.fetchRunDetail.mockResolvedValue({ run: row })
     const container = await mount(
-      <RunsView t={t} locale="en" openSession={() => undefined} initialRunId={row.runId} />,
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId={row.runId} />,
     )
     await act(async () => { await Promise.resolve() })
     return container
@@ -468,5 +468,216 @@ describe('run detail runtime configuration', () => {
     const container = await openDetail(routed)
     const headers = [...container.querySelectorAll('.dsh-pipeline-table thead th')].map(th => th.textContent)
     expect(headers).toContain(en['runs.colRuntime'])
+  })
+})
+
+describe('version diff', () => {
+  const twoVersions: TemplateSummaryView = {
+    id: 'tpl-diff',
+    name: 'evolving',
+    currentVersion: 2,
+    versions: [
+      { version: 1, tasks: [{ id: 'a', do: 'Old work', dependsOn: [] }, { id: 'gone', do: 'Removed', dependsOn: [] }] },
+      {
+        version: 2,
+        defaults: { model: 'm2' },
+        tasks: [
+          { id: 'a', do: 'New work', dependsOn: [], model: 'm2' },
+          { id: 'fresh', do: 'Added', dependsOn: ['a'] },
+        ],
+      },
+    ],
+  }
+
+  const openDiff = async (template: TemplateSummaryView) => {
+    catalog.fetchTemplates.mockResolvedValue([template])
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template,
+      runs: [],
+      defaults: { defaultProvider: 'spawn' },
+    })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    await act(async () => {
+      (container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    const tab = [...container.querySelectorAll('.dsh-pipeline-tab')]
+      .find(item => item.textContent === en['diff.tab']) as HTMLButtonElement
+    await act(async () => { tab.click(); await Promise.resolve() })
+    return container
+  }
+
+  it('groups added, removed, and changed tasks', async () => {
+    const container = await openDiff(twoVersions)
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['diff.addedTitle'])
+    expect(text).toContain(en['diff.removedTitle'])
+    expect(text).toContain(en['diff.changedTitle'])
+    const kinds = [...container.querySelectorAll('.dsh-pipeline-diffBadge')].map(badge => badge.getAttribute('data-kind'))
+    expect(kinds).toEqual(expect.arrayContaining(['added', 'removed', 'changed']))
+  })
+
+  it('shows before and after for a changed field', async () => {
+    const container = await openDiff(twoVersions)
+    const fields = [...container.querySelectorAll('.dsh-pipeline-diffField')].map(field => ({
+      name: field.querySelector('.dsh-pipeline-diffFieldName')?.textContent,
+      before: field.querySelector('.dsh-pipeline-diffBefore')?.textContent,
+      after: field.querySelector('.dsh-pipeline-diffAfter')?.textContent,
+    }))
+    const instruction = fields.find(field => field.before === 'Old work')
+    expect(instruction?.after).toBe('New work')
+  })
+
+  it('reports defaults drift separately', async () => {
+    const container = await openDiff(twoVersions)
+    expect(container.textContent).toContain(en['diff.defaultsTitle'])
+  })
+
+  it('explains that a single-version template cannot be diffed', async () => {
+    const container = await openDiff({
+      id: 'tpl-one',
+      name: 'solo',
+      currentVersion: 1,
+      versions: [{ version: 1, tasks: [{ id: 'a', do: 'Only', dependsOn: [] }] }],
+    })
+    expect(container.textContent).toContain(en['diff.needsTwoVersions'])
+  })
+
+  it('renders no unfilled placeholder', async () => {
+    const container = await openDiff(twoVersions)
+    expect(container.textContent).not.toMatch(/\{\w+\}/u)
+  })
+})
+
+describe('template links from runs', () => {
+  it('opens the template named by a run', async () => {
+    const openTemplate = vi.fn()
+    catalog.fetchRuns.mockResolvedValue([run])
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={openTemplate} />,
+    )
+    const link = container.querySelector('.dsh-pipeline-linkInline') as HTMLButtonElement
+    await act(async () => { link.click(); await Promise.resolve() })
+    expect(openTemplate).toHaveBeenCalledWith('tpl-1')
+  })
+
+  it('offers the template link on the run detail too', async () => {
+    const openTemplate = vi.fn()
+    catalog.fetchRuns.mockResolvedValue([run])
+    catalog.fetchRunDetail.mockResolvedValue({ run })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={openTemplate} initialRunId="run-1" />,
+    )
+    await act(async () => { await Promise.resolve() })
+    const action = [...container.querySelectorAll('button')]
+      .find(button => button.textContent === en['runs.openTemplate']) as HTMLButtonElement
+    await act(async () => { action.click(); await Promise.resolve() })
+    expect(openTemplate).toHaveBeenCalledWith('tpl-1')
+  })
+})
+
+describe('task detail', () => {
+  const detailed: IndexedRunView = {
+    ...run,
+    config: { research: { provider: 'spawn', model: 'm1', maxTokens: 900, agentPreset: 'coder' } },
+    tasks: [{
+      id: 'research',
+      status: 'done',
+      title: 'Research cooling',
+      dependsOn: [],
+      agent: 'spawn',
+      model: 'm1',
+      output: 'the notes',
+      childSessionId: 'session-child',
+      startedAt: Date.now() - 5_000,
+      endedAt: Date.now() - 1_000,
+    }],
+  }
+
+  /** Mount the run detail, then click the DAG node so the task detail replaces the graph. */
+  const openTask = async (row: IndexedRunView, template: TemplateSummaryView = templates[0] as TemplateSummaryView) => {
+    catalog.fetchRuns.mockResolvedValue([row])
+    catalog.fetchRunDetail.mockResolvedValue({ run: row })
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template,
+      runs: [],
+      defaults: { defaultProvider: 'spawn' },
+    })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId={row.runId} />,
+    )
+    await act(async () => { await Promise.resolve() })
+    await act(async () => { await Promise.resolve() })
+    const node = container.querySelector('.dsh-pipeline-dagNode') as SVGGElement
+    await act(async () => {
+      node.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await act(async () => { await Promise.resolve() })
+    return container
+  }
+
+  it('replaces the graph with the selected task’s detail', async () => {
+    const container = await openTask(detailed)
+    expect(container.querySelector('.dsh-pipeline-taskDetail')).not.toBeNull()
+    expect(container.querySelector('.dsh-pipeline-dagSvg')).toBeNull()
+  })
+
+  it('shows the runtime the run recorded, including the knobs', async () => {
+    const container = await openTask(detailed)
+    const detail = container.querySelector('.dsh-pipeline-taskDetail') as Element
+    const text = detail.textContent ?? ''
+    expect(text).toContain(en['task.runtime'])
+    expect(text).toContain('m1')
+    expect(text).toContain('900')
+    expect(text).toContain('coder')
+  })
+
+  it('shows the instruction from the template version and the recorded output', async () => {
+    const container = await openTask(detailed)
+    const text = container.textContent ?? ''
+    // templates[0] v2 research instruction ends with "cooling".
+    expect(text).toContain('Research cooling')
+    expect(text).toContain('the notes')
+  })
+
+  it('links the child session, and says so when none was recorded', async () => {
+    const container = await openTask(detailed)
+    const link = [...container.querySelectorAll('.dsh-pipeline-linkInline')]
+      .find(button => button.textContent?.includes('session-child'))
+    expect(link).toBeDefined()
+
+    const { childSessionId: _omitted, ...bareTask } = detailed.tasks[0] as IndexedRunView['tasks'][number]
+    const bare: IndexedRunView = { ...detailed, tasks: [bareTask] }
+    const withoutChild = await openTask(bare)
+    const dash = [...withoutChild.querySelectorAll('.dsh-pipeline-configUnset')]
+      .some(node => node.textContent === '—')
+    expect(dash).toBe(true)
+  })
+
+  it('keeps the instruction unavailable rather than inventing one when the template is gone', async () => {
+    catalog.fetchTemplates.mockResolvedValue([])
+    catalog.fetchRuns.mockResolvedValue([detailed])
+    catalog.fetchRunDetail.mockResolvedValue({ run: detailed })
+    catalog.fetchTemplateDetail.mockRejectedValue(new Error('gone'))
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId="run-1" />,
+    )
+    await act(async () => { await Promise.resolve() })
+    await act(async () => { await Promise.resolve() })
+    const node = container.querySelector('.dsh-pipeline-dagNode') as SVGGElement
+    await act(async () => {
+      node.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await act(async () => { await Promise.resolve() })
+    expect(container.textContent).toContain(en['task.noInstruction'])
+  })
+
+  it('renders no unfilled placeholder', async () => {
+    const container = await openTask(detailed)
+    expect(container.textContent).not.toMatch(/\{\w+\}/u)
   })
 })

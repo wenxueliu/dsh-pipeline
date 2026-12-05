@@ -171,7 +171,7 @@ A first-class main panel (sidebar icon, order 20, beside the host's own global p
 **Templates** — one card per template: name, id, description, current version, task count, version count, and a small strip of its nodes. Clicking a card opens the template:
 
 - a **version picker**, so any version ever committed can be inspected;
-- two views of that version: its **DAG** (see below), and its **Config** tab;
+- three views of that version: its **DAG** (see below), its **Config** tab, and a **Changes** tab diffing two versions;
 - a task table: id, dependencies, expected output, and any per-task provider or model;
 - every run of that template, with status, progress, start time, elapsed time, and a jump to the owning Session.
 
@@ -183,6 +183,8 @@ The **Config** tab is the answer to "what is this pipeline actually configured t
 
 The page recomputes the resolution client-side, so it works for a version that has never run; a run's own stored configuration is read from the catalog for the run detail.
 
+The **Changes** tab answers "what did appending this version change?". Two pickers choose the versions; the result groups tasks into added, removed, and changed, and every changed task lists its differing fields as before → after, with an explicit `∅` for a value that was unset. The version-level `defaults` block is diffed separately, because a change there moves every node at once. The comparison is a pure function (`src/diff.ts`), so it is tested without a DOM and applies to versions that never ran.
+
 **Instances** — every run on this host, newest first: run id, session, template and version, status, `done/total` with a progress meter, start time, elapsed time, and two actions (open the run, open its session). A status chip row filters the table.
 
 Clicking a run opens it:
@@ -190,9 +192,12 @@ Clicking a run opens it:
 - status, progress, elapsed time, session id;
 - the **run DAG**, each node coloured and glyph-marked by its live state;
 - a task table with each task's **runtime** (the provider and the model, preset, and knobs it actually started with), its dependencies, error, and recorded output behind a disclosure;
+- a **task detail** for any node you select on the graph: its status, duration and start time, the child Session that ran it (clickable), the runtime it started with, the instruction and expected output from the template version, its dependencies as links to the sibling tasks, and its recorded output or error;
 - the run's `params` as JSON.
 
-The runtime column reads the resolution the run recorded with itself, so it stays truthful after the template gains a version with different routing. A row recorded before resolutions existed falls back to the fields the catalog kept, and shows `—` where nothing was recorded rather than inventing a value.
+The runtime column reads the resolution the run recorded with itself, so it stays truthful after the template gains a version with different routing. A row recorded before resolutions existed falls back to the fields the catalog kept, and shows `—` where nothing was recorded rather than inventing a value. The task detail follows the same rule: a field the catalog never recorded reads as unset, and an instruction is reported unavailable when the template it came from has been deleted.
+
+A run links back to the template it came from — the template name in the list and an action on the run detail — and the template links forward to each of its runs, so the catalog is walkable in both directions.
 
 ### The DAG
 

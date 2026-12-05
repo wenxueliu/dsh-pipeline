@@ -118,6 +118,12 @@ export interface IndexedTaskView {
   agentPreset?: string
   output?: string
   error?: string
+  /** Child session that ran this task, once its activation published. */
+  childSessionId?: string
+  /** Epoch milliseconds the task started; absent for rows written before v4. */
+  startedAt?: number
+  /** Epoch milliseconds the task reached a terminal state. */
+  endedAt?: number
 }
 
 /** One run of the host-wide catalog. */
@@ -237,6 +243,9 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
   const agentPreset = text(value.agentPreset)
   const output = text(value.output)
   const error = text(value.error)
+  const childSessionId = text(value.childSessionId)
+  const startedAt = count(value.startedAt)
+  const endedAt = count(value.endedAt)
   return {
     id,
     status: status as TaskStatus,
@@ -247,6 +256,9 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
     ...agentPreset === undefined ? {} : { agentPreset },
     ...output === undefined ? {} : { output },
     ...error === undefined ? {} : { error },
+    ...childSessionId === undefined ? {} : { childSessionId },
+    ...startedAt === undefined ? {} : { startedAt },
+    ...endedAt === undefined ? {} : { endedAt },
   }
 }
 
