@@ -393,8 +393,14 @@ export class PipelineService extends Service {
     // instead of as loose siblings under the root. A single-task run needs no
     // container: its one child already reads unambiguously.
     const container = version.tasks.length > 1
-      ? await this.startContainer(root, runId, record.name, version.version, request, runtimes)
+      ? await this.startContainer(root, runId, record.name, version.version, runtimes)
       : undefined
+    // Resolved per dispatch, not once: a container that has somehow been
+    // disposed must not take the rest of the run with it. `startActivation`
+    // refuses a parent that is no longer the registered agent, so fall back to
+    // the root — a task under the root still runs, it just nests one level
+    // higher than intended.
+    const parentOfTask = (): Agent => this.liveContainer(container) ?? root
 
     appendPluginRecord(session, 'plugin:dsh-pipeline/run', {
       version: 1,
@@ -462,7 +468,7 @@ export class PipelineService extends Service {
       tasks: version.tasks,
       ...request.params === undefined ? {} : { params: request.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
-      execute: (task, prompt, signal, started) => this.executeTask(runId, runtimes.get(task.id), container?.agent ?? root, task, prompt, signal, started),
+      execute: (task, prompt, signal, started) => this.executeTask(runId, runtimes.get(task.id), parentOfTask(), task, prompt, signal, started),
       onChange: transition => {
         this.record(() => {
           appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...transition })
@@ -755,6 +761,21 @@ export class PipelineService extends Service {
   }
 
   /**
+   * The container agent of a run, while it is still the registered live one.
+   *
+   * A task's parent has to be the exact live `Agent`: the subagent manager
+   * rejects a creation whose parent it no longer has registered. Checking here,
+   * at dispatch time, turns a lost container into a nesting degradation instead
+   * of a failed task.
+   * @param container - the container this run started, if any.
+   * @returns the live container agent, or `undefined` when it is gone or absent.
+   */
+  private liveContainer(container: { agent: Agent } | undefined): Agent | undefined {
+    if (container === undefined) return undefined
+    return this.ctx.agents.get(container.agent.id) === container.agent ? container.agent : undefined
+  }
+
+  /**
    * Start the Session that parents every task of a multi-task run.
    *
    * The container has to be a real Agent, because a child's `parentSession` comes
@@ -767,7 +788,6 @@ export class PipelineService extends Service {
    * @param runId - the run whose tasks will descend from this container.
    * @param templateName - template name, for the container's durable label.
    * @param templateVersion - template version, for the container's durable label.
-   * @param request - the start request, whose provider override the container follows.
    * @param runtimes - resolved per-task configuration, used to pick the container's provider.
    * @returns the container's session id and live agent.
    */
@@ -776,11 +796,12 @@ export class PipelineService extends Service {
     runId: string,
     templateName: string,
     templateVersion: number,
-    request: StartRunRequest,
     runtimes: ReadonlyMap<string, TaskRuntimeConfig>,
   ): Promise<{ sessionId: string; agent: Agent } | undefined> {
     // The container is plumbing, not a model turn worth paying for with the
-    // task's routing: it runs on the run's cheapest resolved provider.
+    // task's routing: it runs on the run's cheapest resolved provider. Every
+    // runtime already carries the run-level override — `resolveTaskConfig` folds
+    // it into each task — so reading the first one follows that override too.
     const provider = findFirst(runtimes.values())?.provider ?? this.resolved.defaultProvider
     if (this.ctx.subagents.getProvider(provider) === undefined) return undefined
     try {
@@ -794,7 +815,6 @@ export class PipelineService extends Service {
           text: 'Acknowledge with the single word "ready". Do not call tools and do not explain.',
         }],
         signal: AbortSignal.timeout(this.resolved.taskTimeoutMs),
-        ...request.agent === undefined ? {} : {},
       })
       // The child stays alive for the run's lifetime: disposing it would take the
       // parent Session away from tasks that may still start.
@@ -803,16 +823,28 @@ export class PipelineService extends Service {
         await activation.dispose().catch(() => undefined)
         return undefined
       }
-      // Keep the container resident for the whole run. The activation manager only
-      // settles a child whose inbox is empty, and `inject` queues context WITHOUT
-      // waking the driver — so one parked context item holds the container open at
-      // no model cost. Without this the container is disposed the moment its first
-      // turn ends, and every later task fails with "requires the exact live parent
-      // agent" because its parent is gone.
-      childAgent.inject(createUserMessage({
+      // Keep the container resident for the whole run. The activation manager
+      // settles a child whose inbox is empty, and a parked prompt keeps it in
+      // "wait" instead — but the park only counts once the driver is idle: a
+      // message queued while the first turn is still running is claimed by that
+      // turn's own loop, which drains the inbox and settles the child anyway.
+      // So wait for the trivial turn to end first, then park one prompt WITHOUT
+      // waking the driver, at no model cost. Using `inject` would also be wrong
+      // even when idle: it targets `next-step`, which the next waking turn would
+      // spend a model call on rather than hold. Without any park the container is
+      // disposed the moment its first turn ends and every later task fails with
+      // "requires the exact live parent agent" because its parent is gone.
+      // `whenIdle` alone could outlive a container that already failed, so the
+      // race also releases this path when the activation settles first.
+      await Promise.race([childAgent.whenIdle(), activation.result.catch(() => undefined)])
+      if (this.ctx.agents.get(activation.childId) !== childAgent) {
+        await activation.dispose().catch(() => undefined)
+        return undefined
+      }
+      childAgent.send(createUserMessage({
         content: [{ type: 'text', text: `pipeline ${runId} container: hold until the run settles.` }],
         source: { kind: 'user' },
-      }))
+      }), 'next-turn', false)
       void activation.result.catch(() => undefined)
       this.containerRuns.set(runId, activation)
       return { sessionId: activation.childId, agent: childAgent }
