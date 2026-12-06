@@ -1,0 +1,99 @@
+# dsh-pipeline
+
+The domain of durable DAG pipelines in the DeepSeek Harness: reusable, versioned task graphs and the Sessions that execute them.
+
+## Catalog
+
+**Template**:
+A durable, host-wide definition of a task graph: an identity, a name and description, and an append-only list of versions.
+_Avoid_: workflow, job, flow, pipeline (when the stored object is meant)
+
+**Version**:
+One immutable snapshot of a template's tasks and defaults; every run pins exactly one.
+_Avoid_: revision, iteration
+
+**Defaults**:
+The runtime settings a version shares with every task that does not override them.
+_Avoid_: config, settings (when this layer is meant)
+
+**Archive**:
+Retiring a template without destroying it: it keeps every version and run, refuses new runs and versions, and stays hidden until restored.
+_Avoid_: delete, remove, retire
+
+## Execution
+
+**Run**:
+One execution of a template version with a given set of parameters; it belongs to the Session that started it.
+_Avoid_: instance, execution, job
+
+**Task**:
+One unit of work in a version: an instruction, its dependencies, an expected output, and optional runtime settings.
+_Avoid_: step, node (a node is only how a task is drawn), job
+
+**Dependency**:
+A task that must reach done before another may start.
+_Avoid_: prerequisite, blocker
+
+**Child Session**:
+The fresh Session created to execute one task. It sees none of the conversation and receives only its instruction, the run parameters, and its upstream tasks' outputs.
+_Avoid_: subagent, worker, agent
+
+**Owning Session**:
+The Session that started a run, which owns the run's records and is the only Session whose surfaces list it.
+_Avoid_: parent Session
+
+**Container Session**:
+The Session that parents every task Session of a multi-task run, so the run reads as one entry in the session tree.
+_Avoid_: umbrella, group
+
+**Provider**:
+A registered backend that creates a task's child Session: an in-process new Session, or an external agent launched over ACP or a command.
+_Avoid_: executor, runner, backend
+
+**Runtime**:
+The resolved configuration a child Session starts with: provider, model, reasoning effort, output-token cap, and agent preset.
+_Avoid_: config, profile
+
+**Model**:
+The language model a child Session runs on; it is inherited through the runtime layers unless a task overrides it.
+_Avoid_: wire, backend
+
+**Agent preset**:
+A named child composition — tools, skills, and prompt sections — that a task's child Session can adopt.
+_Avoid_: profile, template
+
+## Authoring
+
+**Draft**:
+A proposed template version that is being validated or is awaiting approval; it is staged, and never durable until approved.
+_Avoid_: proposal, spec
+
+**Preview**:
+The validation-only pass over a draft; it writes nothing and reports every violation at once.
+_Avoid_: dry run, check
+
+**Review card**:
+The blocking prompt that shows a draft and offers the decision — create or archive — with its own options.
+_Avoid_: dialog, modal
+
+**Approval**:
+The user's explicit choice of the review card's affirmative option before a durable write; the absence of a review channel is a refusal.
+_Avoid_: consent, confirmation
+
+**Update**:
+Changing a template's metadata in place while keeping its identity, so every past run stays linked.
+_Avoid_: rename, edit
+
+## Reading
+
+**Host catalog**:
+The derived, host-wide record of templates and runs that the Pipelines page reads, so work started in any Session is findable.
+_Avoid_: index, registry
+
+**Pipelines page**:
+The read-only host-wide surface that lists every template and every run as a DAG.
+_Avoid_: dashboard
+
+**Session surfaces**:
+The header entry and right-sidebar tab that show the runs belonging to one Session.
+_Avoid_: panel
