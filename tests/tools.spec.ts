@@ -161,6 +161,17 @@ describe('pipeline_template', () => {
     expect(description).toContain('ask_user_question')
   })
 
+  it('separates a new input, a changed SOP, and a new scenario', () => {
+    const { tools } = harness()
+    const description = templateTool(tools).description
+    // The three-way distinction is the whole point of the copy: a new input is
+    // params, a changed SOP is a version, and only a new scenario is a template.
+    expect(description).toContain("one scenario's SOP")
+    expect(description).toContain('new INPUT')
+    expect(description).toContain('NEXT VERSION of the same template')
+    expect(description).toContain('a different SCENARIO')
+  })
+
   it('previews without writing or asking', async () => {
     const { tools, staged } = harness()
     drafts.set('tech-article', {

@@ -8,11 +8,31 @@
 
 The graph is the shared element. It is laid out in levels — roots first, every edge pointing to a later level — so fan-out and fan-in both read without crossings inside a level. State never relies on colour alone: each node carries a glyph (`○` pending, `◐` running, `●` done, `✕` failed, `⤼` skipped) and a localized label, and an edge into a running task animates. The toolbar flips the layout between horizontal and vertical, zooms, goes fullscreen, and exports the graph as a PNG.
 
+![State is never colour alone: each of the five states carries a glyph and a localized label](diagrams/states.en.svg)
+
+Where a run lives, and where you watch it, is the next picture — the left half is inside one Session (header entry, right panel, container Session), the right half is the host-wide catalog. Both are read-only.
+
+![Where a run lives and where you watch it: the Session shows its own runs, the host catalog shows every run](diagrams/surfaces.en.svg)
+
 Nothing here writes. Creating a template, starting a run, and aborting one are agent tools, because a tool call carries the Agent whose Session owns the run — so the browser cannot start work in someone else's conversation. Ask the agent in the conversation:
 
 > Create a pipeline "tech-article": research the topic, write 800 words from the notes, then fact-check the article. Each step depends on the previous one. Run it now.
 
 The agent calls `pipeline_template` (`preview`) first: that step only validates and writes nothing, reporting every problem at once. Once the draft passes, it calls `create` — and the agent cannot commit on its own — the tool **blocks**, hands the rendered draft to you as a review card, and only your **Create** click writes it. It then uses `pipeline_run` (`start`), polls with `get` until the run settles, and reports each task's output. The run appears immediately in the Session panel and on the Pipelines page, drawn from the graph recorded before its first task started.
+
+![One authoring round: preview validates without writing, the review card waits for you, create re-validates and commits, then start and get drive the run](diagrams/authoring.en.svg)
+
+## A template is one scenario's SOP
+
+One misreading is common enough to head off here: **a template is one scenario's SOP** — "write the weekly tech digest", "review this batch of contracts". It is the standing sequence for that scenario, reused over and over. A change request is one of exactly three kinds, so tell them apart before acting:
+
+- **Only the input changed** (a new topic, a new article, a new batch): use `pipeline_run`'s `params`, run the same version again, and leave the template alone.
+- **The SOP changed** (another step, a different dependency, a rewritten instruction, new `defaults`): that is **the next version of the same template**. Pass `template_id` and go `preview` → `create`; it appends a version, earlier versions stay intact, and a run can still pin `template_version`.
+- **The scenario changed** (a different goal and artifact): only then does `create` **without** a `template_id` start a new template.
+
+![Which layer a change belongs to: rerun the same version for a new input, append a version to revise the SOP, create a template only for a different scenario](diagrams/lifecycle.en.svg)
+
+So "don't create a new template" is about the first two cases — it does not mean a template cannot be edited.
 
 ### Why preview, then confirm
 
@@ -38,6 +58,8 @@ Because every task runs in its own Session, every task can run on its own model.
 | template | the version's `defaults` | every task of that version |
 | task | a task's own `agent` / `model` / `reasoningEffort` / `maxTokens` / `agentPreset` | that node |
 | run | `pipeline_run`'s `agent` | every task of that run, provider only |
+
+![Where a node's configuration comes from: plugin → template → task → run, each layer overriding the last, and the resolved values that keep their source tag](diagrams/cascade.en.svg)
 
 So the usual place to configure a pipeline is its template's `defaults`. Override on a task only where a node genuinely differs; override on a run only to move a whole run onto another provider without editing the template. The Config tab tags each resolved value with the layer that supplied it, so the cascade is visible rather than assumed.
 

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="392" viewBox="0 0 900 392" role="img">
+  <title>Authoring: validate twice, approve once / Preview and create live in the tool, not in prompt discipline.</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M2 1.5L8 5L2 8.5" fill="none" stroke="#A9B2C8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M2 1.5L8 5L2 8.5" fill="none" stroke="#4D6BFE" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="898.5" height="390.5" rx="18" fill="#F5F6FC" stroke="#E3E7F0" stroke-width="1.5"/>
+  <text x="30" y="44" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="17.5" font-weight="600" fill="#2F3746" text-anchor="start">Authoring: validate twice, approve once</text>
+  <text x="30" y="66" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12" font-weight="400" fill="#6B7590" text-anchor="start">Preview and create live in the tool, not in prompt discipline.</text>
+  <rect x="40" y="100" width="146" height="154" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="58" cy="121" r="3.5" fill="#4D6BFE"/>
+  <text x="67" y="125" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="600" fill="#4D6BFE" text-anchor="start">agent</text>
+  <text x="58" y="158" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="14" font-weight="600" fill="#2F3746" text-anchor="start">preview</text>
+  <text x="58" y="180" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">validates only</text>
+  <text x="58" y="198" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">no writes at all</text>
+  <path d="M190 177H205" fill="none" stroke="#A9B2C8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a)"/>
+  <rect x="210" y="100" width="146" height="154" rx="12" fill="#FFFBF3" stroke="#E9C99B" stroke-width="1.2" stroke-dasharray="5 4"/>
+  <circle cx="228" cy="121" r="3.5" fill="#A9630A"/>
+  <text x="237" y="125" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="600" fill="#A9630A" text-anchor="start">you</text>
+  <text x="228" y="158" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="14" font-weight="600" fill="#2F3746" text-anchor="start">review card</text>
+  <text x="228" y="180" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">Create /</text>
+  <text x="228" y="198" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">Keep editing</text>
+  <text x="228" y="216" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">blocks until</text>
+  <text x="228" y="234" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">you click</text>
+  <path d="M360 177H375" fill="none" stroke="#A9B2C8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a)"/>
+  <rect x="380" y="100" width="146" height="154" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="398" cy="121" r="3.5" fill="#4D6BFE"/>
+  <text x="407" y="125" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="600" fill="#4D6BFE" text-anchor="start">agent</text>
+  <text x="398" y="158" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="14" font-weight="600" fill="#2F3746" text-anchor="start">create</text>
+  <text x="398" y="180" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">re-validates the</text>
+  <text x="398" y="198" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">args</text>
+  <text x="398" y="216" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">commits version N</text>
+  <path d="M530 177H545" fill="none" stroke="#A9B2C8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a)"/>
+  <rect x="550" y="100" width="146" height="154" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="568" cy="121" r="3.5" fill="#4D6BFE"/>
+  <text x="577" y="125" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="600" fill="#4D6BFE" text-anchor="start">agent</text>
+  <text x="568" y="158" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="14" font-weight="600" fill="#2F3746" text-anchor="start">start</text>
+  <text x="568" y="180" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">returns a run_id</text>
+  <text x="568" y="198" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">tasks run in</text>
+  <text x="568" y="216" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">background</text>
+  <path d="M700 177H715" fill="none" stroke="#A9B2C8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a)"/>
+  <rect x="720" y="100" width="146" height="154" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="738" cy="121" r="3.5" fill="#4D6BFE"/>
+  <text x="747" y="125" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="600" fill="#4D6BFE" text-anchor="start">agent</text>
+  <text x="738" y="158" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="14" font-weight="600" fill="#2F3746" text-anchor="start">get</text>
+  <text x="738" y="180" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">polls to terminal</text>
+  <text x="738" y="198" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">reads each output</text>
+  <path d="M283 264V304H113V282" fill="none" stroke="#A9630A" stroke-width="1.5" stroke-dasharray="5 4" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="198" y="326" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#A9630A" text-anchor="middle">Keep editing: your feedback goes back to the agent</text>
+  <line x1="40" y1="346" x2="866" y2="346" stroke="#E3E7F0" stroke-width="1.2"/>
+  <text x="40" y="370" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12.5" font-weight="400" fill="#6B7590" text-anchor="start">No userQuestions channel means refusal: the model cannot write a template. Preview repeats freely and the catalog stays clean.</text>
+</svg>

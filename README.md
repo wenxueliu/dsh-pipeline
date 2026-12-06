@@ -48,6 +48,8 @@ The agent then does five things:
 4. `pipeline_run` (`start`) → returns a `run_id` immediately; tasks run in the background
 5. `pipeline_run` (`get`) → polls until `succeeded` / `failed`, then reads each task's `output` back to you
 
+![One authoring round: preview validates without writing, the review card waits for you, create re-validates and commits, then start and get drive the run](docs/diagrams/authoring.en.svg)
+
 Three things then appear in the UI: a **`2/2` progress entry in the top-right of the Session header**; the **"Pipelines" tab in the right sidebar**, where the run draws as a DAG with each task's state, duration, and output; and the run also shows up on the **Pipelines page** under Instances, next to its template under Templates.
 
 ### Where templates are saved
@@ -64,10 +66,21 @@ So:
 - **A run's Sessions form one family.** A run of more than one task gets a container Session that parents every task, so it appears in the session tree as one expandable entry (`pipeline run-xxx · template vN`) with the tasks underneath. A single-task run skips the container: one child under the root already reads unambiguously.
 - **Runs belong to their Session, but the catalog is host-wide.** Only the owning Session's header and sidebar panel show a run's live progress through the projection, and `listRuns` never sees another Session's runs. The **Pipelines page** lists runs from every Session, read from a derived host catalog, so you can find work started anywhere. To run the same template elsewhere, `start` it again from that Session.
 - To see what exists, ask the agent to list the templates; it calls `pipeline_template` with `action: "list"`.
-- To change a pipeline, do not create a new one: `preview` then `create` again with the same `template_id` to append a version. Earlier versions stay intact and a run can pin `template_version`. The review card names the version it would become (`v3`, currently serving `v2`), so an append is never mistaken for a new template.
 - To change only the **name or description**, use `update` rather than `create`: it edits the metadata in place and keeps the id, so past runs stay linked to the same template. Renaming through `create` would add a version whose task graph never changed.
 - An append that omits `description` **keeps the existing one**; adding a version should never quietly edit the catalog entry.
 - **An unapproved draft is not stored anywhere durable.** It is staged per Session only while its review card is open, so a restart during the review means asking the agent to preview again.
+
+### A template is one scenario's SOP
+
+The storage notes above invite one misreading, so state it plainly: **a template is one scenario's SOP** — "write the weekly tech digest", "review this batch of contracts", "publish one article". It is the standing sequence for that scenario, reused over and over. A change request is one of exactly three kinds, so tell them apart before acting:
+
+- **The input changed** (a new topic, a new article, a new batch). That is `pipeline_run`'s `params`; the template is not touched, and the same version runs again.
+- **The SOP changed** (another step, a different dependency, a rewritten instruction, a new `defaults`). That is **the next version of the same template** — adjusting the SOP. Pass the original `template_id`, `preview`, then `create`: it appends a version, earlier versions stay intact, and a run can still pin `template_version`. The review card names the version it would become (`v3`, currently serving `v2`).
+- **The scenario changed** (a different goal and a different artifact, with no relationship that makes either SOP replace the other). Only now is `create` **without a `template_id`** right.
+
+![Which layer the change belongs to: rerun the same version for new inputs, append a version to revise the SOP, create a template only for a different scenario](docs/diagrams/lifecycle.en.svg)
+
+So "don't create a new template" covers the **first two cases only** — it means "don't duplicate a template just to change an input or adjust one step", not "a template cannot be edited". Folding a SOP change into `params` makes one template behave according to whatever the caller passes; duplicating it into `tpl-2` scatters one scenario across templates nobody can tell apart, and past runs stop being findable through the template they came from.
 
 ### A real example
 
@@ -135,6 +148,8 @@ Each task's child Session is started from four layers, and a value from a later 
 | 3. task | a task's own `agent`, `model`, `reasoningEffort`, `maxTokens`, `agentPreset` | that node |
 | 4. run | `pipeline_run`'s `agent` | every task of that run, provider only |
 
+![Where a node's configuration comes from: plugin → template → task → run, each layer overriding the last, and the resolved values that keep their source tag](docs/diagrams/cascade.en.svg)
+
 So the answer to "where do I configure this pipeline" is usually **the template's `defaults` block**, because that is the layer shared by a template's nodes and versioned with them. Use a task override only where a node genuinely differs — a cheap model for triage, a strong one for the draft. Use the run override to move a whole run onto another provider without editing the template.
 
 Provider cascades through all four layers; the other knobs cascade through layers 2 and 3 only. A run cannot move every node onto one model, because a template that deliberately routes different nodes to different models would silently lose that routing.
@@ -176,6 +191,8 @@ Runs are appended to the owning Session's log as `plugin:dsh-pipeline/run`, `/ta
 ## Web UI
 
 The package ships a browser half (`exports["./client"]`, declared through `dsh.client`), so `dsh web` picks it up with no change to the harness or the profile's patch. There are two surfaces: a **Pipelines page** for the host-wide catalog, and **Session surfaces** for the runs of one conversation.
+
+![Where a run lives and where you watch it: the Session shows its own runs, the host catalog shows every run, and both are read-only](docs/diagrams/surfaces.en.svg)
 
 ### The Pipelines page
 
@@ -220,6 +237,8 @@ Both a template version and a run are drawn as a layered dependency graph:
 - **State is never colour alone** — every node carries a glyph (`○` pending, `◐` running, `●` done, `✕` failed, `⤼` skipped) and its localized label. Edges take the running style (a moving dash) when their target is in flight.
 - **Toolbar** — flip between horizontal and vertical layout, zoom in/out (35 %–180 %), reset, fullscreen, and export the graph as a PNG.
 - **Node detail** — clicking a node opens a side panel with its id, state, dependencies, instruction, output or error. In a run detail the same click highlights the task's table row.
+
+![State is never colour alone: each of the five states carries a glyph and a localized label, so it survives a greyscale screenshot](docs/diagrams/states.en.svg)
 
 Layout is a pure function (`src/dag.ts`) shared by the host program and the bundle, so it is unit-tested without a DOM.
 
@@ -344,5 +363,14 @@ pnpm test        # vitest: scheduler, catalog, routes, DAG layout, wire parsing,
 ```
 
 The test suite mounts the pages in jsdom and asserts on the DOM, so a change that breaks the graph or the copy fails a test rather than only a screenshot. `tests/render.spec.tsx` and `tests/pages.spec.tsx` stub the UI primitives package (it imports CSS modules and peer packages Node cannot load) and assert on structure and localized copy.
+
+### The diagrams
+
+`docs/diagrams/` holds the document illustrations, one file per language (`lifecycle.zh.svg` / `lifecycle.en.svg`), referenced from `docs/DETAIL.zh.md`, `docs/DETAIL.md`, and both READMEs. They are **committed artifacts**: to change the wording, edit the `<text>` in the SVG. There is no generator to rerun, because the layout is drawn by hand rather than derived from data.
+
+- **One concept per diagram**, with short labels only; the explanation belongs in the prose, or the picture turns into dense text in a frame.
+- **Separate files per language**, never bilingual inside one image. `tests/metadata.spec.ts` checks that every referenced file exists and that a translated document points at its own language's diagrams, so a Chinese page citing an English SVG fails the suite.
+- **`docs/` is in `package.json`'s `files`**, so the whole directory ships and the subdirectory needs no separate entry. The plugin detail page resolves these relative paths through `detailImage`, and SVG is an accepted media type.
+- Use fonts the host actually has (`Noto Sans` / `Noto Sans CJK SC`) or plain geometry rather than a symbol only one font ships — `⤼` is drawn as a path for exactly that reason.
 
 > ⚠️ **Restart `dsh web` after updating the host half**: the process caches the plugin's `package.json` exports resolution and the loaded host modules, and HMR ignores them because the plugin is installed through `node_modules`. The browser bundle is re-read on the next page load; the host routes are not. Toggling the plugin off and on in the profile also re-registers its services without a full restart.

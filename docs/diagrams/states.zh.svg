@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="250" viewBox="0 0 900 250" role="img">
+  <title>状态不只靠颜色 / 模板版本与 run 共用同一套节点状态。</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M2 1.5L8 5L2 8.5" fill="none" stroke="#A9B2C8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M2 1.5L8 5L2 8.5" fill="none" stroke="#4D6BFE" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="898.5" height="248.5" rx="18" fill="#F5F6FC" stroke="#E3E7F0" stroke-width="1.5"/>
+  <text x="30" y="44" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="17.5" font-weight="600" fill="#2F3746" text-anchor="start">状态不只靠颜色</text>
+  <text x="30" y="66" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12" font-weight="400" fill="#6B7590" text-anchor="start">模板版本与 run 共用同一套节点状态。</text>
+  <rect x="28" y="100" width="160" height="92" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="62" cy="142" r="19" fill="#A9B2C814"/>
+  <text x="62" y="149" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="20" font-weight="400" fill="#A9B2C8" text-anchor="middle">○</text>
+  <text x="90" y="130" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="13.5" font-weight="600" fill="#2F3746" text-anchor="start">等待</text>
+  <text x="90" y="150" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="start">依赖未满足</text>
+  <rect x="200" y="100" width="160" height="92" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="234" cy="142" r="19" fill="#4D6BFE14"/>
+  <text x="234" y="149" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="20" font-weight="400" fill="#4D6BFE" text-anchor="middle">◐</text>
+  <text x="262" y="130" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="13.5" font-weight="600" fill="#2F3746" text-anchor="start">执行中</text>
+  <text x="262" y="150" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="start">入边流动</text>
+  <rect x="372" y="100" width="160" height="92" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="406" cy="142" r="19" fill="#1F8F5F14"/>
+  <text x="406" y="149" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="20" font-weight="400" fill="#1F8F5F" text-anchor="middle">●</text>
+  <text x="434" y="130" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="13.5" font-weight="600" fill="#2F3746" text-anchor="start">完成</text>
+  <text x="434" y="150" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="start">输出可读</text>
+  <rect x="544" y="100" width="160" height="92" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="578" cy="142" r="19" fill="#C0392B14"/>
+  <text x="578" y="149" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="20" font-weight="400" fill="#C0392B" text-anchor="middle">✕</text>
+  <text x="606" y="130" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="13.5" font-weight="600" fill="#2F3746" text-anchor="start">失败</text>
+  <text x="606" y="150" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="start">下游跳过</text>
+  <rect x="716" y="100" width="160" height="92" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="750" cy="142" r="19" fill="#A9630A14"/>
+  <path d="M740 135H752A9 9 0 0 1 752 151" fill="none" stroke="#A9630A" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="M748 145l4.5 6.5 6-4" fill="none" stroke="#A9630A" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="778" y="130" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="13.5" font-weight="600" fill="#2F3746" text-anchor="start">跳过</text>
+  <text x="778" y="150" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="start">上游失败</text>
+  <text x="28" y="216" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12" font-weight="400" fill="#6B7590" text-anchor="start">根节点在第一层，每条边都指向更靠后的层，所以扇出与汇合都不会在同一层内交叉。</text>
+  <text x="28" y="236" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12" font-weight="400" fill="#6B7590" text-anchor="start">符号与本地化文案始终一起出现，所以灰度截图里也读得出状态。</text>
+</svg>

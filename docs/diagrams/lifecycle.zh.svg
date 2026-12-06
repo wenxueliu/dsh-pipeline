@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="427" viewBox="0 0 900 427" role="img">
+  <title>改动落在哪一层？ / 先问「改的是输入还是 SOP」，再决定「跑一次、追加版本，还是新建模板」。</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M2 1.5L8 5L2 8.5" fill="none" stroke="#A9B2C8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M2 1.5L8 5L2 8.5" fill="none" stroke="#4D6BFE" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="898.5" height="425.5" rx="18" fill="#F5F6FC" stroke="#E3E7F0" stroke-width="1.5"/>
+  <text x="30" y="44" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="17.5" font-weight="600" fill="#2F3746" text-anchor="start">改动落在哪一层？</text>
+  <text x="30" y="66" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12" font-weight="400" fill="#6B7590" text-anchor="start">先问「改的是输入还是 SOP」，再决定「跑一次、追加版本，还是新建模板」。</text>
+  <rect x="24" y="96" width="272" height="197" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="46" cy="128" r="4.5" fill="#1F8F5F"/>
+  <text x="58" y="133" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="15.5" font-weight="600" fill="#1F8F5F" text-anchor="start">只换输入</text>
+  <text x="46" y="156" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">场景不变，SOP 不变</text>
+  <text x="46" y="192" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12.5" font-weight="400" fill="#2F3746" text-anchor="start">模板一个字节都不动。同一个版本反复跑，</text><text x="46" y="212" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12.5" font-weight="400" fill="#2F3746" text-anchor="start">每次只是 params 不同。</text>
+  <rect x="46" y="242" width="152.82500000000005" height="27" rx="8" fill="#1F8F5F14" stroke="none" stroke-width="1.2"/>
+  <text x="56" y="260" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="11.5" font-weight="400" fill="#1F8F5F" text-anchor="start">pipeline_run · params</text>
+  <rect x="310" y="96" width="272" height="197" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="332" cy="128" r="4.5" fill="#4D6BFE"/>
+  <text x="344" y="133" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="15.5" font-weight="600" fill="#4D6BFE" text-anchor="start">改 SOP</text>
+  <text x="332" y="156" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">步骤 / 依赖 / 指令 / defaults</text>
+  <text x="332" y="192" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12.5" font-weight="400" fill="#2F3746" text-anchor="start">带上同一个 template_id 追加一版。旧</text><text x="332" y="212" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12.5" font-weight="400" fill="#2F3746" text-anchor="start">版本原样保留，旧 run 仍指向旧版。</text>
+  <rect x="332" y="242" width="203.42499999999995" height="27" rx="8" fill="#4D6BFE14" stroke="none" stroke-width="1.2"/>
+  <text x="342" y="260" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="11.5" font-weight="400" fill="#4D6BFE" text-anchor="start">preview → create(template_id)</text>
+  <rect x="596" y="96" width="272" height="197" rx="12" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <circle cx="618" cy="128" r="4.5" fill="#A9630A"/>
+  <text x="630" y="133" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="15.5" font-weight="600" fill="#A9630A" text-anchor="start">换一个场景</text>
+  <text x="618" y="156" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">目标与产物都不同</text>
+  <text x="618" y="192" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12.5" font-weight="400" fill="#2F3746" text-anchor="start">这才需要一条新模板：create 不带</text><text x="618" y="212" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="12.5" font-weight="400" fill="#2F3746" text-anchor="start">template_id。两条 SOP 互不相干。</text>
+  <rect x="618" y="242" width="57.95" height="27" rx="8" fill="#A9630A14" stroke="none" stroke-width="1.2"/>
+  <text x="628" y="260" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="11.5" font-weight="400" fill="#A9630A" text-anchor="start">create</text>
+  <rect x="46" y="311" width="50" height="38" rx="8" fill="#E3F5EC" stroke="none" stroke-width="1.2"/>
+  <text x="71" y="334" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="11" font-weight="400" fill="#1F8F5F" text-anchor="middle">v3</text>
+  <rect x="94" y="311" width="50" height="38" rx="8" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <text x="119" y="328" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="9.5" font-weight="400" fill="#6B7590" text-anchor="middle">run 1</text>
+  <text x="119" y="341" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="middle">p1</text>
+  <rect x="156" y="311" width="50" height="38" rx="8" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <text x="181" y="328" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="9.5" font-weight="400" fill="#6B7590" text-anchor="middle">run 2</text>
+  <text x="181" y="341" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="middle">p2</text>
+  <rect x="218" y="311" width="50" height="38" rx="8" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <text x="243" y="328" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="9.5" font-weight="400" fill="#6B7590" text-anchor="middle">run 3</text>
+  <text x="243" y="341" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="middle">p3</text>
+  <rect x="332" y="317" width="28.65" height="20" rx="10" fill="#EEF1F7" stroke="none" stroke-width="1.2"/><text x="340" y="331" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">v1</text>
+  <rect x="370" y="317" width="28.65" height="20" rx="10" fill="#EEF1F7" stroke="none" stroke-width="1.2"/><text x="378" y="331" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">v2</text>
+  <rect x="408" y="317" width="28.65" height="20" rx="10" fill="#EEF1F7" stroke="none" stroke-width="1.2"/><text x="416" y="331" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#6B7590" text-anchor="start">v3</text>
+  <text x="450" y="331" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="13" fill="#A9B2C8">→</text>
+  <rect x="472" y="317" width="28.65" height="20" rx="10" fill="#E8EDFF" stroke="none" stroke-width="1.2"/><text x="480" y="331" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="11.5" font-weight="400" fill="#4D6BFE" text-anchor="start">v4</text>
+  <text x="512" y="331" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#A9B2C8" text-anchor="start">此后新 run 用它</text>
+  <rect x="618" y="311" width="100" height="38" rx="8" fill="#EEF1F7" stroke="none" stroke-width="1.2"/>
+  <text x="668" y="326" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#6B7590" text-anchor="middle">旧场景</text>
+  <text x="668" y="340" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="9.5" font-weight="400" fill="#A9B2C8" text-anchor="middle">tpl-A</text>
+  <rect x="730" y="311" width="116" height="38" rx="8" fill="#FBEFDA" stroke="none" stroke-width="1.2"/>
+  <text x="788" y="326" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="10" font-weight="400" fill="#A9630A" text-anchor="middle">新场景</text>
+  <text x="788" y="340" font-family='"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace' font-size="9.5" font-weight="400" fill="#A9630A" text-anchor="middle">tpl-B</text>
+  <rect x="24" y="369" width="852" height="34" rx="10" fill="#FFFFFF" stroke="#E3E7F0" stroke-width="1.2"/>
+  <rect x="24" y="369" width="4" height="34" rx="2" fill="#4D6BFE"/>
+  <text x="44" y="391" font-family='"Noto Sans","DejaVu Sans","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif' font-size="13" font-weight="600" fill="#2F3746" text-anchor="start">模板 = 一个场景的 SOP：版本记 SOP 怎么变，params 记每次的输入。</text>
+</svg>

@@ -42,6 +42,40 @@ describe('bundle display metadata', () => {
     }
   })
 
+  it('resolves every image a detail document references', () => {
+    // One bad path would render as a broken image in the plugin detail page, and
+    // a Chinese doc pointing at an English diagram is exactly that kind of slip.
+    for (const document of ['docs/DETAIL.en.md', 'docs/DETAIL.zh.md']) {
+      const path = join(root, document)
+      if (!existsSync(path)) continue
+      const text = readFileSync(path, 'utf8')
+      const images = [...text.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/gu)].map(match => match[1])
+      expect(images.length, `${document} should carry diagrams, not only prose`).toBeGreaterThanOrEqual(3)
+      for (const image of images) {
+        expect(existsSync(join(dirname(path), String(image))), `${document} -> ${String(image)}`).toBe(true)
+      }
+      // A translated document must reference its own language's diagrams. The
+      // hero image is language-neutral (no text), so only `diagrams/` is checked.
+      const expected = document.includes('.zh.') ? '.zh.svg' : '.en.svg'
+      for (const image of images) {
+        if (!String(image).startsWith('diagrams/')) continue
+        expect(String(image), `${document} -> ${String(image)}`).toContain(expected)
+      }
+    }
+  })
+
+  it('resolves every image the READMEs reference too', () => {
+    for (const [file, expected] of [['README.zh-CN.md', '.zh.svg'], ['README.md', '.en.svg']] as const) {
+      const path = join(root, file)
+      const images = [...readFileSync(path, 'utf8').matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/gu)].map(match => match[1])
+      expect(images.length, `${file} should carry diagrams`).toBeGreaterThanOrEqual(3)
+      for (const image of images) {
+        expect(existsSync(join(root, String(image))), `${file} -> ${String(image)}`).toBe(true)
+        if (String(image).startsWith('docs/diagrams/')) expect(String(image)).toContain(expected)
+      }
+    }
+  })
+
   it('ships every locale, document, and icon in the exports map', () => {
     const manifest = readJson(join(root, 'package.json')) as { exports: Record<string, string>; files: string[] }
     expect(manifest.exports['./locale/*.json']).toBe('./locale/*.json')
