@@ -6,7 +6,8 @@
  * @module dsh-pipeline/client
  */
 
-import type { ClientContext } from './contract.ts'
+import type { ClientContext, SessionTarget } from './contract.ts'
+import { subagentChatAddress } from './contract.ts'
 import { en, NS, zh } from './locales.ts'
 import { PipelineButton } from './PipelineButton.tsx'
 import { PipelinePanel } from './PipelinePanel.tsx'
@@ -65,6 +66,25 @@ export function apply(ctx: ClientContext): void {
     name: 'sidebar.right.pane.tab',
     key: ID,
     locale: NS,
+    inject: () => ({
+      // The panel is a tab of one Session's right sidebar, so opening a
+      // `subagentchat` resource here lands beside the graph the user is reading
+      // instead of replacing it. The child's own address is preferred over an
+      // assumed parent: a task of a multi-task run hangs off the container, not
+      // off the Session whose panel is open.
+      openAside: (childSessionId: string, parentSessionId: string) => {
+        const address = ctx.get('sessions')?.subagentAddress?.(childSessionId)
+          ?? { parentSessionId, childSessionId, mode: 'unknown' as const }
+        try {
+          ctx.sidebarRight.openResource(subagentChatAddress(address), { kind: 'subagentchat', preferNewPane: true })
+        } catch {
+          // No Session surface is mounted (the column shows a global panel), or
+          // nothing claims the address: fall back to the main column rather than
+          // making the click a no-op.
+          ctx.get('uiWorkspace')?.openSession?.(address)
+        }
+      },
+    }),
   }, PipelinePanel)), 'dsh-pipeline: panel body')
   ctx.effect(() => ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
@@ -111,9 +131,12 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     inject: () => ({
       // Resolved per click, so a profile without the workspace UI still renders
-      // the page and simply cannot navigate.
-      openSession: (sessionId: string) => {
-        ctx.get('uiWorkspace')?.openSession?.({ sessionId })
+      // the page and simply cannot navigate. The bare id is the right target: the
+      // workspace UI resolves it against the client catalog, which supplies the
+      // child's parent and mode, and falls back to a read-only address when the
+      // child is only known from its list summary.
+      openSession: (target: SessionTarget) => {
+        ctx.get('uiWorkspace')?.openSession?.(target)
       },
     }),
   }, WorkflowsPage)), 'dsh-pipeline: workflows page')

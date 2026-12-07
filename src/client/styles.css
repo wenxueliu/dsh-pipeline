@@ -897,6 +897,40 @@
   font-size: 12px;
 }
 
+.dsh-pipeline-taskActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The panel column is narrow, so this action is an icon for the same reason the
+   duration beside it is abbreviated: the task title keeps the space. It carries
+   a faint border so it reads as a control rather than as another fact, which is
+   the difference between a discoverable action and a decoration. */
+.dsh-pipeline-taskAside {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+.dsh-pipeline-taskAside:hover {
+  border-color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-link);
+}
+
+.dsh-pipeline-taskAside:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+}
+
 .dsh-pipeline-section {
   margin-bottom: 16px;
 }

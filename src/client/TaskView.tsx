@@ -106,7 +106,7 @@ export function TaskView({
                 <button
                   type="button"
                   className="dsh-pipeline-link dsh-pipeline-linkInline dsh-pipeline-mono"
-                  title={t('runs.openSession')}
+                  title={t('task.openSessionHint')}
                   onClick={() => { openSession(task.childSessionId as string) }}
                 >
                   {task.childSessionId}

@@ -9,6 +9,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconRefreshOutlineRegular: () => <span aria-hidden>↻</span>,
   IconSearchOutlineRegular: () => <span aria-hidden>⌕</span>,
   IconChecklistOutlineRegular: () => <span aria-hidden>☑</span>,
+  IconCompareSplitOutlineRegular: () => <span aria-hidden>⧉</span>,
 }))
 
 /**
@@ -108,8 +109,9 @@ describe('DagGraph', () => {
 })
 
 describe('PipelinePanel', () => {
+  const openAside = vi.fn()
   const panel = (view: unknown) => renderToStaticMarkup(
-    <PipelinePanel useProjection={() => view} t={t} />,
+    <PipelinePanel useProjection={() => view} t={t} sessionId="session-own" openAside={openAside} />,
   )
 
   it('draws each run as a DAG with its task rows', () => {
@@ -136,6 +138,26 @@ describe('PipelinePanel', () => {
       tasks: [{ id: 'solo', status: 'done', title: 'Solo', dependsOn: [] }],
     }))
     expect(markup).toContain('Solo')
+  })
+
+  it('offers the aside jump only for a task that recorded a child Session', () => {
+    // The fixture records none, which is the external-provider case: no button,
+    // and the row keeps its duration where the action would have gone.
+    expect(panel(runView())).not.toContain(en['panel.openAside'])
+
+    const markup = panel(runView({
+      tasks: [{
+        id: 'research',
+        status: 'done',
+        title: 'Research',
+        dependsOn: [],
+        childSessionId: 'session-child',
+        startedAt: Date.now() - 5_000,
+        endedAt: Date.now() - 3_000,
+      }],
+    }))
+    expect(markup).toContain(en['panel.openAside'])
+    expect(markup).toContain(en['panel.openAsideHint'])
   })
 })
 

@@ -31,6 +31,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconRefreshOutlineRegular: () => <span aria-hidden>↻</span>,
   IconSearchOutlineRegular: () => <span aria-hidden>⌕</span>,
   IconChecklistOutlineRegular: () => <span aria-hidden>☑</span>,
+  IconCompareSplitOutlineRegular: () => <span aria-hidden>⧉</span>,
 }))
 
 const catalog = vi.hoisted(() => ({
@@ -681,6 +682,32 @@ describe('task detail', () => {
     const dash = [...withoutChild.querySelectorAll('.dsh-pipeline-configUnset')]
       .some(node => node.textContent === '—')
     expect(dash).toBe(true)
+  })
+
+  it('hands the child session to navigation as a bare id, not a wrapper object', async () => {
+    // The navigation API reads `target.childSessionId` or takes the id itself; a
+    // `{ sessionId }` wrapper reads as `undefined` there and silently does
+    // nothing, which is exactly how these jumps used to fail.
+    const openSession = vi.fn()
+    catalog.fetchRuns.mockResolvedValue([detailed])
+    catalog.fetchRunDetail.mockResolvedValue({ run: detailed })
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0] as TemplateSummaryView, runs: [], defaults: { defaultProvider: 'spawn' } })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={openSession} openTemplate={() => undefined} initialRunId={detailed.runId} />,
+    )
+    await act(async () => { await Promise.resolve() })
+    await act(async () => { await Promise.resolve() })
+    const node = container.querySelector('.dsh-pipeline-dagNode') as SVGGElement
+    await act(async () => {
+      node.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await act(async () => { await Promise.resolve() })
+    const link = [...container.querySelectorAll('.dsh-pipeline-linkInline')]
+      .find(button => button.textContent?.includes('session-child')) as HTMLButtonElement
+    await act(async () => { link.click(); await Promise.resolve() })
+    expect(openSession).toHaveBeenCalledWith('session-child')
+    expect(typeof openSession.mock.calls[0]?.[0]).toBe('string')
   })
 
   it('keeps the instruction unavailable rather than inventing one when the template is gone', async () => {

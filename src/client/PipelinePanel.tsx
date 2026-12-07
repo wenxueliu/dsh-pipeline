@@ -7,6 +7,7 @@
  */
 
 import { useEffect, useState } from 'react'
+import { IconCompareSplitOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PipelinePanelProps, Translate } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
@@ -22,7 +23,7 @@ const UNKNOWN_DURATION = '–'
  * @param props - Session projection seat and this bundle's translator.
  * @returns the run list, or the empty state when the Session has no runs.
  */
-export function PipelinePanel({ useProjection, t }: PipelinePanelProps) {
+export function PipelinePanel({ useProjection, t, sessionId, openAside }: PipelinePanelProps) {
   const view = readPipelineView(useProjection('pipeline'))
   const runs = view === undefined ? [] : [...view.runs].reverse()
   const live = runs.some(run => run.status === 'running')
@@ -83,7 +84,17 @@ export function PipelinePanel({ useProjection, t }: PipelinePanelProps) {
                       onSelect={id => { setSelected(previous => ({ ...previous, [run.runId]: id })) }}
                     />
                     <ul className="dsh-pipeline-tasks">
-                      {run.tasks.map(task => <TaskRow key={task.id} task={task} t={t} now={now} />)}
+                      {run.tasks.map(task => (
+                        <TaskRow
+                          key={task.id}
+                          task={task}
+                          t={t}
+                          now={now}
+                          onOpenAside={task.childSessionId === undefined
+                            ? undefined
+                            : () => { openAside(task.childSessionId as string, sessionId) }}
+                        />
+                      ))}
                     </ul>
                   </>
                 )
@@ -119,7 +130,13 @@ export function panelGraph(run: RunView, t: Translate): DagGraphTask[] {
   })
 }
 
-function TaskRow({ task, t, now }: { task: TaskView; t: Translate; now: number }) {
+function TaskRow({ task, t, now, onOpenAside }: {
+  task: TaskView
+  t: Translate
+  now: number
+  /** Absent when the task recorded no child Session to open. */
+  onOpenAside: (() => void) | undefined
+}) {
   const duration = task.startedAt === undefined
     ? UNKNOWN_DURATION
     : elapsed(t, task.startedAt, task.endedAt, task.status === 'in_progress', now)
@@ -130,7 +147,26 @@ function TaskRow({ task, t, now }: { task: TaskView; t: Translate; now: number }
         {glyphOf(task.status)}
       </span>
       <span className="dsh-pipeline-taskTitle" title={label}>{label}</span>
-      <span className="dsh-pipeline-duration">{duration}</span>
+      {onOpenAside === undefined
+        ? <span className="dsh-pipeline-duration">{duration}</span>
+        : (
+          <span className="dsh-pipeline-taskActions">
+            <span className="dsh-pipeline-duration">{duration}</span>
+            {/* The panel is itself a tab of this Session's right sidebar, so this
+                opens the child's conversation in a second pane beside the graph
+                rather than navigating away from the run. An icon rather than a
+                label: the column is narrow and the task title needs the room. */}
+            <button
+              type="button"
+              className="dsh-pipeline-taskAside"
+              aria-label={t('panel.openAside')}
+              title={t('panel.openAsideHint')}
+              onClick={onOpenAside}
+            >
+              <IconCompareSplitOutlineRegular size={13} aria-hidden />
+            </button>
+          </span>
+        )}
       {task.error === undefined ? null : <p className="dsh-pipeline-error">{task.error}</p>}
       {task.output === undefined ? null : (
         <details className="dsh-pipeline-output">
