@@ -7,14 +7,9 @@
 import type { ReactNode } from 'react'
 import type { Translate } from './contract.ts'
 import { fill } from './locales.ts'
-import type { FailureView, IndexedRunView, RunStatus } from './wire.ts'
+import type { FailureView, IndexedRunView, RunDisplayStatus } from './wire.ts'
 
-/**
- * Run state as the views draw it: the recorded states plus the two the Host
- * derives — `interrupted` for a run no process owns, `awaiting_human` for one
- * that is holding at a gate.
- */
-export type RunDisplayStatus = RunStatus | 'interrupted' | 'awaiting_human'
+export type { RunDisplayStatus } from './wire.ts'
 
 /** Icon glyph per run state. */
 const RUN_GLYPH: Record<RunDisplayStatus, string> = {
@@ -137,7 +132,10 @@ export function when(value: number, locale: string | undefined): string {
  */
 export function progressOf(run: IndexedRunView): { done: number; total: number } {
   const total = run.tasks.length
-  const done = run.tasks.filter(task => task.status === 'done' || task.status === 'failed' || task.status === 'skipped').length
+  // A gated task's work is done; only its release is not. Counting it as
+  // unfinished would show a run parked at its last node as barely started.
+  const done = run.tasks.filter(task => task.status === 'done' || task.status === 'awaiting_human'
+    || task.status === 'failed' || task.status === 'skipped').length
   return { done, total }
 }
 

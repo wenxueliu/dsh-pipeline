@@ -13,26 +13,20 @@ import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
 import type { RunView, TaskStatus, TaskView } from './wire.ts'
-import { readPipelineView } from './wire.ts'
+import { displayRunStatus, readPipelineView } from './wire.ts'
 import { elapsed } from './ui.tsx'
-import type { RunDisplayStatus } from './ui.tsx'
 
 const UNKNOWN_DURATION = '–'
 
 /**
  * The state one run is in, as the panel should say it.
- *
- * The projection can only report recorded states, so a run holding at a gate
- * still reads `running` there; the gates it carries are what make "waiting for
- * you" the honest label.
  * @param run - the projected run.
  * @returns the status to draw.
  */
-function displayStatus(run: RunView): RunDisplayStatus {
-  if (run.status !== 'running') return run.status
-  const waiting = (run.gates ?? []).length > 0
-  const working = run.tasks.some(task => task.status === 'in_progress')
-  return waiting && !working ? 'awaiting_human' : run.status
+function displayStatus(run: RunView): ReturnType<typeof displayRunStatus> {
+  // The projection derives the same answer, but reading the tasks keeps the
+  // panel and the host page on one rule rather than two implementations.
+  return displayRunStatus(run.status, run.tasks)
 }
 
 /**

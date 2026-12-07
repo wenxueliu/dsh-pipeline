@@ -15,6 +15,7 @@
 import type { Translate } from './contract.ts'
 import { fill } from './locales.ts'
 import type { IndexedRunView, IndexedTaskView, TemplateVersionView, TaskConfigView } from './wire.ts'
+import { gatesOf } from './wire.ts'
 import { attemptLabel, elapsed, failureLabel, runStatusLabel } from './ui.tsx'
 
 /** Props of the task detail view. */
@@ -54,6 +55,9 @@ export function TaskView({
   const index = siblings.findIndex(item => item.id === task.id)
   const previous = index > 0 ? siblings[index - 1] : undefined
   const next = index >= 0 ? siblings[index + 1] : undefined
+  // The same derivation the run views use, so a task page never disagrees with
+  // the row that opened it about what a gate can be sent back to.
+  const gateTargets = gatesOf(run.tasks).find(gate => gate.taskId === task.id)?.targets ?? []
   const span = task.startedAt === undefined
     ? undefined
     : elapsed(t, task.startedAt, task.endedAt, task.status === 'in_progress', Date.now())
@@ -89,6 +93,12 @@ export function TaskView({
           <dt>{t('runs.colStatus')}</dt>
           <dd><span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span></dd>
         </div>
+        {(task.round ?? 1) > 1 ? (
+          <div>
+            <dt>{t('task.roundLabel')}</dt>
+            <dd className="dsh-pipeline-mono">{fill(t('task.round'), { n: task.round ?? 1 })}</dd>
+          </div>
+        ) : null}
         {(task.attempts ?? 1) > 1 || task.restored === true ? (
           <div>
             <dt>{t('task.attempts')}</dt>
@@ -125,6 +135,17 @@ export function TaskView({
           </dd>
         </div>
       </dl>
+
+      {task.status === 'awaiting_human'
+        ? (
+          <p className="dsh-pipeline-gate">
+            <span>⏸ {t('task.gateOpen')}</span>
+            {gateTargets.length === 0
+              ? null
+              : <span className="dsh-pipeline-gateTargets">{t('task.gateTargets')}: {gateTargets.join(' · ')}</span>}
+          </p>
+        )
+        : null}
 
       {task.restored === true
         ? <p className="dsh-pipeline-pageNote">{t('task.restoredHint')}</p>

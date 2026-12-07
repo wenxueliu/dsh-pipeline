@@ -334,7 +334,7 @@ Both a template version and a run are drawn as a layered dependency graph:
 - **Toolbar** — flip between horizontal and vertical layout, zoom in/out (35 %–180 %), reset, fullscreen, and export the graph as a PNG.
 - **Node detail** — clicking a node opens a side panel with its id, state, dependencies, instruction, output or error. In a run detail the same click highlights the task's table row.
 
-![State is never colour alone: each of the five states carries a glyph and a localized label, so it survives a greyscale screenshot](docs/diagrams/states.en.svg)
+![State is never colour alone: each of the six states carries a glyph and a localized label, so it survives a greyscale screenshot](docs/diagrams/states.en.svg)
 
 Layout is a pure function (`src/dag.ts`) shared by the host program and the bundle, so it is unit-tested without a DOM.
 
@@ -417,10 +417,10 @@ Both stores live under `$DSH_HOME/storages/`:
 
 Nothing prunes it: a row is how its Sessions stay findable, so removing one is always an explicit act.
 
-The catalog is derived, not the source of truth**: a run's full detail stays in the owning Session's log, while the catalog holds identity, status, the recorded graph (each task's `depends_on`, provider), each task's attempt count and every attempt's child Session, its classified `failure`, whether its output was `restored`, the run's `resumedFrom`, and each task's output or error, clamped to 8 000 characters per task. So:
+The catalog is derived, not the source of truth**: a run's full detail stays in the owning Session's log, while the catalog holds identity, status, the recorded graph (each task's `depends_on`, provider), each task's attempt count and every attempt's child Session, its classified `failure`, whether its output was `restored`, the run's `resumedFrom`, the retry policy the run resolved, each task's rework round and gate flag, and each task's output or error, clamped to 8 000 characters per task. So:
 
 - Deleting `dsh_pipeline_runs.json` loses the catalog but no run's real record; the Session log still holds it — and a **resume reads the Session log**, never the catalog's clamped copy.
-- On startup, rows a previous process left `running` are marked `aborted` with their unfinished tasks `skipped`, because no scheduler in this process can take them over.
+- On startup, rows a previous process left `running` are marked `aborted` with their unfinished tasks `skipped`, because no scheduler in this process can take them over — **except a row parked at a human gate**, which is waiting rather than broken and is left for the next decision to rebuild.
 - The catalog keeps every run until one is deleted; `pipeline_run` with `action: "delete"` (or the page) removes a run and **archives** its container and task Sessions, so they leave the session list while their records stay readable. Archiving is DSH's own mechanism: records are never destroyed, and an archived Session can be unarchived from the app.
 - Each task's text is clamped on write, so one runaway output cannot grow the catalog without limit.
 

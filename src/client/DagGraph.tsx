@@ -90,6 +90,20 @@ const STATUS_GLYPH: Record<TaskStatus, string> = {
 }
 
 /**
+ * Whether a status's glyph must be drawn rather than typed.
+ *
+ * The pause glyph is not in every font a host may resolve, and a node whose
+ * state marker renders as tofu is exactly the failure the glyph exists to
+ * prevent. Two bars are the same shape with no font involved — the same reason
+ * `docs/diagrams/` draws `⤼` as a path.
+ * @param status - the task state.
+ * @returns whether to draw bars instead of a character.
+ */
+function hasDrawnGlyph(status: TaskStatus): boolean {
+  return status === 'awaiting_human'
+}
+
+/**
  * Lay a task list out once per graph or direction change.
  * @param tasks - the graph.
  * @param direction - layout direction.
@@ -300,8 +314,20 @@ export function DagGraph({ tasks, t, onSelect, selected, exportName, note }: Dag
                   >
                     <rect width={NODE_WIDTH} height={NODE_HEIGHT} rx={8} className="dsh-pipeline-dagNodeBox" />
                     <circle cx={14} cy={18} r={4} className="dsh-pipeline-dagDot" />
-                    <text x={24} y={22} className="dsh-pipeline-dagState">
-                      {STATUS_GLYPH[task.status]} {t(`task.status.${task.status}`)}
+                    {hasDrawnGlyph(task.status)
+                      ? (
+                        <g className="dsh-pipeline-dagPause" aria-hidden>
+                          <rect x={24} y={12} width={3.5} height={11} rx={1.2} />
+                          <rect x={30} y={12} width={3.5} height={11} rx={1.2} />
+                        </g>
+                      )
+                      : (
+                        <text x={24} y={22} className="dsh-pipeline-dagState">
+                          {STATUS_GLYPH[task.status]}
+                        </text>
+                      )}
+                    <text x={hasDrawnGlyph(task.status) ? 40 : 32} y={22} className="dsh-pipeline-dagState">
+                      {t(`task.status.${task.status}`)}
                     </text>
                     <text x={12} y={44} className="dsh-pipeline-dagTitle">
                       {clip(task.title ?? task.id, 22)}

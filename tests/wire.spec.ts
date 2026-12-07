@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   readIndexedRun,
+  displayRunStatus,
+  gatesOf,
   readPipelineView,
   readRunCatalog,
   readRunDetail,
@@ -229,5 +231,49 @@ describe('resolved run configuration', () => {
 
   it('rejects a config that is not an object', () => {
     expect(readRunCatalog({ runs: [{ ...withConfig, config: 'nope' }] })?.[0]?.config).toBeUndefined()
+  })
+})
+
+describe('the run state a view should draw', () => {
+  const gated = (status: 'in_progress' | 'awaiting_human' | 'done') => [
+    { id: 'design', status: 'done' as const, dependsOn: [] },
+    { id: 'sign-off', status, dependsOn: ['design'], round: 2 },
+    { id: 'build', status: 'pending' as const, dependsOn: ['sign-off'] },
+  ]
+
+  it('reports a run whose only unfinished work is a gate as waiting for a person', () => {
+    expect(displayRunStatus('running', gated('awaiting_human'))).toBe('awaiting_human')
+  })
+
+  it('keeps reporting running while anything is still executing', () => {
+    // A gate beside a live sibling: the run is working, and the gate is listed.
+    expect(displayRunStatus('running', [
+      ...gated('awaiting_human'),
+      { id: 'other', status: 'in_progress' as const, dependsOn: [] },
+    ])).toBe('running')
+  })
+
+  it('leaves every recorded terminal state alone', () => {
+    for (const status of ['succeeded', 'failed', 'aborted'] as const) {
+      expect(displayRunStatus(status, gated('awaiting_human'))).toBe(status)
+    }
+  })
+
+  it('says running when no gate is open', () => {
+    expect(displayRunStatus('running', gated('in_progress'))).toBe('running')
+    expect(displayRunStatus('running', gated('done'))).toBe('running')
+  })
+
+  it('lists each gate with the tasks it can be sent back to, nearest first', () => {
+    const gates = gatesOf([
+      { id: 'a', status: 'done' as const, dependsOn: [], title: 'Architect it' },
+      { id: 'b', status: 'done' as const, dependsOn: ['a'] },
+      { id: 'c', status: 'awaiting_human' as const, dependsOn: ['b'], round: 2 },
+    ])
+    expect(gates).toEqual([{ taskId: 'c', round: 2, targets: ['c', 'b', 'a'] }])
+  })
+
+  it('finds no gate when nothing is waiting', () => {
+    expect(gatesOf(gated('done'))).toEqual([])
   })
 })

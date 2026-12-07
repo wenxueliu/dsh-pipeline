@@ -235,8 +235,55 @@ describe('RunsView', () => {
     expect(text).toContain('tech-article')
     expect(text).toContain(en['run.status.running'])
     expect(text).toContain('1/3')
-    expect(container.querySelectorAll('.dsh-pipeline-chip')).toHaveLength(5)
+    // all, running, awaiting a person, succeeded, failed, aborted
+    expect(container.querySelectorAll('.dsh-pipeline-chip')).toHaveLength(6)
     expect(container.querySelector('.dsh-pipeline-meter > span')).not.toBeNull()
+  })
+
+  it('shows a run parked at a gate as waiting for a person, not as running', async () => {
+    // The catalog only records `running`, so the page has to derive the wait from
+    // the graph; otherwise the one run that needs a decision reads as busy.
+    const gated: IndexedRunView = {
+      ...run,
+      tasks: [
+        { id: 'architecture', status: 'done', title: 'Architect it', dependsOn: [], output: 'the design' },
+        { id: 'sign-off', status: 'awaiting_human', title: 'Sign off', dependsOn: ['architecture'], human: true, round: 1 },
+        { id: 'build', status: 'pending', title: 'Build it', dependsOn: ['sign-off'] },
+      ],
+    }
+    catalog.fetchRuns.mockResolvedValue([gated])
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} />,
+    )
+    const text = container.textContent ?? ''
+    // The chip row always names every filter, so the assertion is on the row's
+    // own status cell rather than on the page text.
+    const statusCell = container.querySelector('tbody tr .dsh-pipeline-status')
+    expect(statusCell?.textContent).toContain(en['run.status.awaiting_human'])
+    expect(text).not.toContain('◐')
+    // A gated task's work is done; only its release is not.
+    expect(text).toContain('2/3')
+  })
+
+  it('finds a waiting run through its own filter', async () => {
+    const gated: IndexedRunView = {
+      ...run,
+      tasks: [
+        { id: 'architecture', status: 'done', title: 'Architect it', dependsOn: [] },
+        { id: 'sign-off', status: 'awaiting_human', title: 'Sign off', dependsOn: ['architecture'], human: true },
+      ],
+    }
+    catalog.fetchRuns.mockResolvedValue([gated, { ...run, runId: 'run-2' }])
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} />,
+    )
+    const chip = [...container.querySelectorAll('.dsh-pipeline-chip')]
+      .find(item => item.textContent === en['run.status.awaiting_human']) as HTMLElement
+    expect(chip).toBeDefined()
+    await act(async () => { chip.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const rows = container.querySelectorAll('tbody tr')
+    expect(rows).toHaveLength(1)
+    expect(container.textContent ?? '').toContain('run-1')
   })
 
   it('filters by status', async () => {

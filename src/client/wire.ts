@@ -259,6 +259,87 @@ const FAILURE_KINDS: ReadonlySet<string> = new Set(['HARD', 'SILENT', 'CASCADE',
 const FAILURE_SEVERITIES: ReadonlySet<string> = new Set(['LOW', 'MEDIUM', 'HIGH'])
 
 /**
+ * Run state as the views draw it: the recorded states plus the two the client
+ * derives — `interrupted` for a run no process owns, `awaiting_human` for one
+ * that is holding at a gate.
+ *
+ * Both are facts about the process rather than the log, so neither crosses the
+ * wire; a recorded run parked at a gate still says `running` in its own record.
+ */
+export type RunDisplayStatus = RunStatus | 'interrupted' | 'awaiting_human'
+
+/** The minimum a task must expose for the derived run state to be readable. */
+export interface GatingTask {
+  id: string
+  status: TaskStatus
+  title?: string | undefined
+  dependsOn: readonly string[]
+  round?: number | undefined
+}
+
+/**
+ * The gates a run is holding, derived from its tasks.
+ *
+ * The projection derives the same thing on the Host; this is the catalog's copy
+ * of the rule, so the Pipelines page can say "waiting for you" about a run it
+ * only knows from a `running` row. A gate exists exactly while its task reads
+ * `awaiting_human`, which is why nothing extra has to be carried across.
+ * @param tasks - the run's tasks.
+ * @returns one entry per gated task, in task order.
+ */
+export function gatesOf(tasks: readonly GatingTask[]): GateView[] {
+  const gated = tasks.filter(task => task.status === 'awaiting_human')
+  if (gated.length === 0) return []
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  return gated.map(task => ({
+    taskId: task.id,
+    ...task.title === undefined ? {} : { title: task.title },
+    round: task.round ?? 1,
+    // The person may act on the gated task itself or on anything it was built
+    // from; `dependsOn` is the only edge a recorded run carries.
+    targets: ancestryOf(task.id, byId),
+  }))
+}
+
+/**
+ * A task followed by its ancestors, nearest first.
+ * @param taskId - the gated task.
+ * @param byId - every task of the run.
+ * @returns candidate send-back targets.
+ */
+function ancestryOf(taskId: string, byId: ReadonlyMap<string, GatingTask>): string[] {
+  const order: string[] = [taskId]
+  const seen = new Set([taskId])
+  for (let index = 0; index < order.length; index += 1) {
+    for (const dependency of byId.get(order[index] ?? '')?.dependsOn ?? []) {
+      if (seen.has(dependency)) continue
+      seen.add(dependency)
+      order.push(dependency)
+    }
+  }
+  return order
+}
+
+/**
+ * The state a run should be shown in.
+ *
+ * A gate outranks liveness on purpose: a parked run has nothing executing, and
+ * one a restart dropped is rebuilt the moment someone decides, so calling it
+ * "interrupted" would describe work that stopped as work that broke and hide the
+ * decision it is asking for. `pending` does not count as working here — a task
+ * blocked by a gate is exactly what "waiting" means.
+ * @param status - the recorded run status.
+ * @param tasks - the run's tasks.
+ * @returns the status to draw.
+ */
+export function displayRunStatus(status: RunStatus, tasks: readonly GatingTask[]): RunDisplayStatus {
+  if (status !== 'running') return status
+  const waiting = tasks.some(task => task.status === 'awaiting_human')
+  const working = tasks.some(task => task.status === 'in_progress')
+  return waiting && !working ? 'awaiting_human' : status
+}
+
+/**
  * Read the projection value delivered by `useProjection('pipeline')`.
  * @param value - the projection value, `undefined` until the Session's first frame.
  * @returns the runs, or `undefined` when the value is absent or not the expected view.

@@ -8,7 +8,7 @@
 
 The graph is the shared element. It is laid out in levels — roots first, every edge pointing to a later level — so fan-out and fan-in both read without crossings inside a level. State never relies on colour alone: each node carries a glyph (`○` pending, `◐` running, `⏸` waiting for you, `●` done, `✕` failed, `⤼` skipped) and a localized label, and an edge into a running task animates. A node that has been sent back carries its round (`Round 2`) in the corner: the badge is how a rework shows without a back-edge, which a layered layout cannot draw. The toolbar flips the layout between horizontal and vertical, zooms, goes fullscreen, and exports the graph as a PNG.
 
-![State is never colour alone: each of the five states carries a glyph and a localized label](diagrams/states.en.svg)
+![State is never colour alone: each of the six states carries a glyph and a localized label](diagrams/states.en.svg)
 
 Where a run lives, and where you watch it, is the next picture — the left half is inside one Session (header entry, right panel, container Session), the right half is the host-wide catalog. Both are read-only.
 

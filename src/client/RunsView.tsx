@@ -14,9 +14,10 @@ import type { Translate } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
-import type { IndexedRunView, RetryPolicyView, RunStatus, TaskConfigView, TemplateVersionView } from './wire.ts'
+import type { IndexedRunView, RetryPolicyView, RunDisplayStatus, TaskConfigView, TemplateVersionView } from './wire.ts'
 import { TaskView } from './TaskView.tsx'
 import { AttemptLine, EmptyState, Notice, PageFrame, elapsed, progressOf, runStatusLabel, when } from './ui.tsx'
+import { displayRunStatus, gatesOf } from './wire.ts'
 
 /** Props of the runs tab. */
 export interface RunsViewProps {
@@ -39,7 +40,7 @@ type CatalogState =
   | { status: 'ready'; runs: IndexedRunView[] }
 
 /** Status bucket for the filter chips. */
-type StatusFilter = 'all' | RunStatus
+type StatusFilter = 'all' | RunDisplayStatus
 
 /**
  * The runs tab.
@@ -84,7 +85,7 @@ export function RunsView({ t, locale, openSession, openTemplate, initialRunId }:
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase()
     return runs.filter(run => {
-      if (filter !== 'all' && run.status !== filter) return false
+      if (filter !== 'all' && displayRunStatus(run.status, run.tasks) !== filter) return false
       if (keyword === '') return true
       return [run.templateName, run.templateId, run.runId, run.sessionId]
         .some(value => value.toLowerCase().includes(keyword))
@@ -105,7 +106,9 @@ export function RunsView({ t, locale, openSession, openTemplate, initialRunId }:
     )
   }
 
-  const filters: readonly StatusFilter[] = ['all', 'running', 'succeeded', 'failed', 'aborted']
+  // `awaiting_human` is a filter of its own: a run waiting for a person is the
+  // one thing an operator most wants to find, and it is not "running".
+  const filters: readonly StatusFilter[] = ['all', 'running', 'awaiting_human', 'succeeded', 'failed', 'aborted']
 
   return (
     <PageFrame
@@ -175,6 +178,7 @@ export function RunsView({ t, locale, openSession, openTemplate, initialRunId }:
             <tbody>
               {filtered.map(run => {
                 const { done, total } = progressOf(run)
+                const status = displayRunStatus(run.status, run.tasks)
                 return (
                   <tr key={run.runId}>
                     <td>
@@ -194,11 +198,11 @@ export function RunsView({ t, locale, openSession, openTemplate, initialRunId }:
                         <span className="dsh-pipeline-tag">{fill(t('templates.version'), { version: run.templateVersion })}</span>
                       </button>
                     </td>
-                    <td><span className="dsh-pipeline-status" data-status={run.status}>{runStatusLabel(t, run.status)}</span></td>
+                    <td><span className="dsh-pipeline-status" data-status={status}>{runStatusLabel(t, status)}</span></td>
                     <td>
                       <span className="dsh-pipeline-mono">{fill(t('run.progress'), { done, total })}</span>
                       <span className="dsh-pipeline-meter" aria-hidden>
-                        <span style={{ width: `${total === 0 ? 0 : Math.round((done / total) * 100)}%` }} data-status={run.status} />
+                        <span style={{ width: `${total === 0 ? 0 : Math.round((done / total) * 100)}%` }} data-status={status} />
                       </span>
                     </td>
                     <td className="dsh-pipeline-cellText">{when(run.startedAt, locale)}</td>
@@ -312,6 +316,8 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
   }
 
   const { done, total } = progressOf(detail)
+  const status = displayRunStatus(detail.status, detail.tasks)
+  const gates = gatesOf(detail.tasks)
   const graphTasks = runGraph(detail, t)
   const params = detail.params === undefined ? undefined : describeParams(detail.params)
   const selectedTask = detail.tasks.find(task => task.id === taskId)
@@ -361,7 +367,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
       <dl className="dsh-pipeline-facts">
         <div>
           <dt>{t('runs.colStatus')}</dt>
-          <dd><span className="dsh-pipeline-status" data-status={detail.status}>{runStatusLabel(t, detail.status)}</span></dd>
+          <dd><span className="dsh-pipeline-status" data-status={status}>{runStatusLabel(t, status)}</span></dd>
         </div>
         <div>
           <dt>{t('runs.colProgress')}</dt>
@@ -420,6 +426,15 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
         </div>
       </dl>
 
+      {gates.map(gate => (
+        <p key={gate.taskId} className="dsh-pipeline-gate">
+          <span>⏸ {t('task.gateOpen')}</span>
+          <span className="dsh-pipeline-gateTargets">
+            {t('task.gateTargets')}: {gate.targets.join(' · ')}
+          </span>
+        </p>
+      ))}
+
       <section className="dsh-pipeline-section">
         <header className="dsh-pipeline-sectionHead">
           <h2 className="dsh-pipeline-sectionTitle">{t('runs.graphTitle')}</h2>
@@ -461,6 +476,12 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
                   </td>
                   <td>
                     <span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span>
+                    {(task.round ?? 1) > 1
+                      ? <span className="dsh-pipeline-tag">{fill(t('task.round'), { n: task.round ?? 1 })}</span>
+                      : null}
+                    {task.human === true
+                      ? <span className="dsh-pipeline-tag" title={t('task.gateOpen')}>{t('task.gate')}</span>
+                      : null}
                     {task.restored === true
                       ? <span className="dsh-pipeline-tag" data-restored="true" title={t('task.restoredHint')}>{t('task.restored')}</span>
                       : null}
