@@ -31,6 +31,13 @@ export const indexedTaskConfigSchema = z.object({
   agentPreset: z.string().min(1).optional(),
 }).strict()
 
+/** One task's resolved retry policy, as the catalog carries it. */
+export const indexedRetrySchema = z.object({
+  maxAttempts: z.number().int().positive(),
+  backoffMs: z.number().int().nonnegative(),
+  maxBackoffMs: z.number().int().nonnegative(),
+}).strict()
+
 /** One task's classified failure, as the catalog carries it. */
 export const indexedFailureSchema = z.object({
   kind: z.enum(['HARD', 'SILENT', 'CASCADE', 'LOOP']),
@@ -92,6 +99,11 @@ export const runIndexSchema = z.object({
   /** Resolved per-task configuration; absent in rows written before v3. */
   config: z.record(z.string(), indexedTaskConfigSchema).optional(),
   /**
+   * Resolved retry policy, keyed by task id; absent in rows written before v7 and
+   * when no task authored a policy. An absent entry means one attempt.
+   */
+  retry: z.record(z.string(), indexedRetrySchema).optional(),
+  /**
    * The Session that parents every task of this run, when the run has more than
    * one task. Absent for a single-task run, whose task hangs off the caller's
    * Session directly, and for rows written before containers existed.
@@ -110,11 +122,11 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 6,
+  version: 7,
   // v1 rows lack the graph fields, v2 the resolved config, v3 per-task timing,
-  // v4 the container session, and v5 the attempt and failure records; the schema
-  // declares all of them optional.
-  compatibleVersions: [1, 2, 3, 4, 5],
+  // v4 the container session, v5 the attempt and failure records, and v6 the
+  // resolved retry policy; the schema declares all of them optional.
+  compatibleVersions: [1, 2, 3, 4, 5, 6],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
@@ -208,18 +220,29 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
 /**
  * Seed a row from storage, closing one a previous process left `running`: no
  * scheduler in this process can revive it, and the detail stays in the Session log.
+ *
+ * The unfinished tasks get the same `CASCADE` envelope an abort writes, because
+ * these two are the same situation seen from different sides — the task never ran
+ * and nothing it did caused that. Without it, the one case where a run stops for
+ * reasons outside the graph would be the only one with no classified failure.
  * @param record - the stored row.
  * @param now - current epoch milliseconds, used when the row has no end.
  * @returns the repaired row, or the input reference when it needs no repair.
  */
 export function repairLoadedRun(record: RunIndexRecord, now: number): RunIndexRecord {
   if (record.status !== 'running') return record
+  const reason = 'process stopped before the run finished'
   return {
     ...record,
     status: 'aborted',
     endedAt: record.endedAt ?? now,
     tasks: record.tasks.map(task => task.status === 'done' || task.status === 'failed' || task.status === 'skipped'
       ? task
-      : { ...task, status: 'skipped', error: 'process stopped before the run finished' }),
+      : {
+        ...task,
+        status: 'skipped',
+        error: reason,
+        failure: { kind: 'CASCADE', severity: 'LOW', retryable: false, message: reason, attempt: 0, observedAt: now },
+      }),
   }
 }

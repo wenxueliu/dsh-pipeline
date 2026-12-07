@@ -32,6 +32,7 @@ import { DagRun } from './run.ts'
 import type { TaskAdoption, TaskOutcome, TaskTransition } from './run.ts'
 import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
+import type { TaskRetryRecord } from './records.ts'
 import { buildTemplateRecord, issueMessages, latestVersionAt, matchesFilter, taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
 import { outputWarning, parallelWarning, renderDraftMarkdown } from './preview.ts'
@@ -566,6 +567,7 @@ export class PipelineService extends Service {
     // higher than intended.
     const parentOfTask = (): Agent => this.liveContainer(container) ?? root
 
+    const recordedRetry = retryRecord(retries)
     appendPluginRecord(session, 'plugin:dsh-pipeline/run', {
       version: 1,
       runId,
@@ -575,6 +577,10 @@ export class PipelineService extends Service {
       // The resolved configuration, so the run remains reproducible from its own
       // log even after the template gains a newer version.
       config: Object.fromEntries([...configs].map(([id, resolved]) => [id, toTaskRuntimeConfig(resolved)])),
+      // The resolved retry policy, for the same reason: raising or removing it in
+      // a later version must not rewrite what this run actually did. A task that
+      // authored nothing is omitted, which reads unambiguously as "tried once".
+      ...recordedRetry === undefined ? {} : { retry: recordedRetry },
       ...container === undefined ? {} : { containerSessionId: container.sessionId },
       ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
     })
@@ -623,6 +629,7 @@ export class PipelineService extends Service {
       startedAt,
       ...plan.params === undefined ? {} : { params: plan.params },
       config: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime])),
+      ...recordedRetry === undefined ? {} : { retry: recordedRetry },
       tasks,
       ...container === undefined ? {} : { containerSessionId: container.sessionId },
       ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
@@ -1302,6 +1309,25 @@ function taskTitle(instruction: string): string {
     title += character
   }
   return title
+}
+
+/**
+ * Flatten the resolved retry policies to the record shape.
+ *
+ * A task that authored nothing is omitted rather than written as `maxAttempts: 1`:
+ * an absent entry is what every run recorded before this feature has, so the two
+ * read the same way and neither invents a decision the author did not make.
+ * @param retries - resolved policies for this run.
+ * @returns the record payload, or `undefined` when no task has a policy.
+ */
+function retryRecord(retries: ReadonlyMap<string, ResolvedRetry>): Record<string, TaskRetryRecord> | undefined {
+  const entries = [...retries].filter(([, policy]) => policy.maxAttempts > 1)
+  if (entries.length === 0) return undefined
+  return Object.fromEntries(entries.map(([id, policy]) => [id, {
+    maxAttempts: policy.maxAttempts,
+    backoffMs: policy.backoffMs,
+    maxBackoffMs: policy.maxBackoffMs,
+  }]))
 }
 
 /** A recorded `running` run with no live scheduler in this process did not survive the restart. */

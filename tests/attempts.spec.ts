@@ -557,3 +557,41 @@ describe('the LOOP envelope is the budget speaking, not the failure', () => {
     }
   }, 60_000)
 })
+
+describe('the run records the retry policy it resolved', () => {
+  it('writes one entry per task that authored a policy, and none for the rest', async () => {
+    const { root, service, settle, dispose } = await mount(request =>
+      request.includes('always fails') ? { error: 'boom' } : { text: 'ok' })
+    try {
+      const template = await service.createTemplate({
+        name: 'mixed',
+        tasks: [
+          { id: 'retried', do: 'always fails', retry: { maxAttempts: 2, backoffMs: 0 } },
+          { id: 'plain', do: 'works' },
+        ],
+      })
+      const started = await service.startRun(root, { templateId: template.id })
+      await settle(started.runId)
+      const row = service.getIndexedRun(started.runId)
+      // Only the task that asked for retries is recorded: an absent entry is how
+      // "tried once" reads, and it matches rows written before the policy existed.
+      // The cap is the fixture's own ceiling — this mount allows no backoff at all.
+      expect(row?.retry).toEqual({ retried: { maxAttempts: 2, backoffMs: 0, maxBackoffMs: 0 } })
+      expect(row?.retry?.plain).toBeUndefined()
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+
+  it('records nothing when no task authored a policy', async () => {
+    const { root, service, settle, dispose } = await mount(() => ({ text: 'ok' }))
+    try {
+      const template = await service.createTemplate({ name: 'plain', tasks: single() })
+      const started = await service.startRun(root, { templateId: template.id })
+      await settle(started.runId)
+      expect(service.getIndexedRun(started.runId)?.retry).toBeUndefined()
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+})

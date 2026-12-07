@@ -88,3 +88,11 @@ The adoption is only sound when the inputs are identical, so a resume refuses a 
 
 Nothing resumes automatically. A restart still closes a `running` row as `aborted` with its unfinished tasks `skipped`; whether to spend the money again is a decision for a person or the agent, not a side effect of starting the host.
 
+
+## What a run records about itself
+
+A run writes its resolved configuration and its resolved retry policy into its own `plugin:dsh-pipeline/run` record. Both exist for the same reason: a template is edited by appending versions, so a later version can raise a retry budget, remove one, or route a node elsewhere — and none of that may rewrite what an earlier run actually did. The run detail reads those records instead of re-deriving them from the template, which is why an old run still reports the policy it ran under after the template changes.
+
+A task with no authored policy has no entry. That is deliberately the same shape a run recorded before retry existed has, so one absent entry means one thing — "tried once" — rather than two different absences a reader would have to tell apart.
+
+The host catalog mirrors both fields, so the Pipelines page can answer "what did this run actually do" without opening the owning Session. The catalog is a derived copy: deleting it loses no run, and a resume reads the Session log rather than the catalog's clamped copy of a task's output.

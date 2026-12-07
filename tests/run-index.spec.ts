@@ -173,8 +173,9 @@ describe('container session in the catalog', () => {
   })
 
   it('accepts every earlier row through the compatible window', () => {
-    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5])
-    expect(runsDomain.version).toBe(6)
+    // v7 adds the resolved retry policy; every earlier generation still reads.
+    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6])
+    expect(runsDomain.version).toBe(7)
   })
 })
 
@@ -261,5 +262,28 @@ describe('attempts and failures in the catalog', () => {
     expect(legacy.tasks[0]?.attempts).toBeUndefined()
     expect(legacy.tasks[0]?.failure).toBeUndefined()
     expect(legacy.tasks[0]?.restored).toBeUndefined()
+  })
+})
+
+describe('startup repair and the failure vocabulary', () => {
+  it('classifies the tasks a dead process left behind, the way an abort does', () => {
+    const stored = runIndexSchema.parse(run('run-1', {
+      status: 'running',
+      tasks: [
+        { id: 'done-one', status: 'done' },
+        { id: 'was-running', status: 'in_progress' },
+      ],
+    }))
+    const repaired = repairLoadedRun(stored, 1_796_400_000_000)
+    // The same situation an abort writes, so a reader sees one vocabulary for
+    // "this task never ran" instead of an unexplained skip.
+    expect(repaired.tasks[1]?.failure).toMatchObject({
+      kind: 'CASCADE',
+      severity: 'LOW',
+      retryable: false,
+      message: 'process stopped before the run finished',
+    })
+    // A task that already settled keeps whatever it had.
+    expect(repaired.tasks[0]?.failure).toBeUndefined()
   })
 })

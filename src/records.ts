@@ -27,6 +27,16 @@ export const taskConfigSchema = z.object({
   agentPreset: z.string().min(1).optional(),
 }).strict()
 
+/**
+ * One task's retry policy as the run resolved it, so the run stays reproducible
+ * from its own log: a later version could raise, lower, or remove the policy.
+ */
+export const taskRetrySchema = z.object({
+  maxAttempts: z.number().int().positive(),
+  backoffMs: z.number().int().nonnegative(),
+  maxBackoffMs: z.number().int().nonnegative(),
+}).strict()
+
 /** Run creation: binds a run to the template version it executes. */
 export const runRecordSchema = z.object({
   version: z.literal(1),
@@ -39,6 +49,11 @@ export const runRecordSchema = z.object({
    * before the resolver existed; those runs used the provider alone.
    */
   config: z.record(z.string(), taskConfigSchema).optional(),
+  /**
+   * Resolved retry policy, keyed by task id. Absent in runs recorded before the
+   * policy existed, and for a task that declared none; those were tried once.
+   */
+  retry: z.record(z.string(), taskRetrySchema).optional(),
   /** The terminal run this one continues; written only by a resume. */
   resumedFrom: z.string().min(1).optional(),
 })
@@ -93,6 +108,8 @@ export const runStatusRecordSchema = z.object({
 
 /** One task's resolved configuration as stored. */
 export type TaskConfigRecord = z.infer<typeof taskConfigSchema>
+/** One task's resolved retry policy as stored. */
+export type TaskRetryRecord = z.infer<typeof taskRetrySchema>
 /** Validated run record. */
 export type RunRecord = z.infer<typeof runRecordSchema>
 /** Validated task record. */
@@ -110,6 +127,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       templateVersion: number
       params?: JsonValue
       config?: Record<string, TaskConfigRecord>
+      retry?: Record<string, TaskRetryRecord>
       resumedFrom?: string
     }
     /** One task state transition within a run. */

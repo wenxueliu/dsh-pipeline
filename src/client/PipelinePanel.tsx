@@ -64,6 +64,13 @@ export function PipelinePanel({ useProjection, t, sessionId, openAside }: Pipeli
                 <span className="dsh-pipeline-chevron" aria-hidden>{expanded ? '▾' : '▸'}</span>
                 <span className="dsh-pipeline-runTitle">
                   {run.templateId} <span className="dsh-pipeline-duration">{fill(t('run.version'), { version: run.templateVersion })}</span>
+                  {run.resumedFrom === undefined
+                    ? null
+                    : (
+                      <span className="dsh-pipeline-tag" title={t('runs.resumedFromHint')}>
+                        {fill(t('panel.resumedFrom'), { run: run.resumedFrom })}
+                      </span>
+                    )}
                 </span>
                 <span className="dsh-pipeline-runMeta">
                   <span className="dsh-pipeline-status" data-status={run.status}>{t(`run.status.${run.status}`)}</span>
@@ -115,9 +122,13 @@ export function PipelinePanel({ useProjection, t, sessionId, openAside }: Pipeli
  */
 export function panelGraph(run: RunView, t: Translate): DagGraphTask[] {
   return run.tasks.map(task => {
-    // The state line already names the status, so the second line only adds the
-    // provider when the task overrode the run default.
-    const subtitle = task.agent ?? (task.error === undefined ? undefined : t('task.status.failed'))
+    // The state line already names the status, so the second line only adds what
+    // it cannot say: the attempt this node is on, or that its output was carried.
+    const subtitle = (task.attempts ?? 1) > 1
+      ? fill(t('task.attemptCountInferred'), { n: task.attempts ?? 1 })
+      : task.restored === true
+        ? t('task.restored')
+        : task.agent ?? (task.error === undefined ? undefined : t('task.status.failed'))
     return {
       id: task.id,
       title: task.id,

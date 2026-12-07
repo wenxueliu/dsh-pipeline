@@ -181,6 +181,8 @@ export interface IndexedRunView {
   params?: unknown
   /** Resolved per-task configuration, keyed by task id; absent in older rows. */
   config?: Record<string, TaskConfigView>
+  /** Resolved retry policy, keyed by task id; absent when no task authored one. */
+  retry?: Record<string, RetryPolicyView>
   /** The Session parenting every task, for a run of more than one task. */
   containerSessionId?: string
   /** The terminal run this one continues; absent unless it was started by resume. */
@@ -402,6 +404,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
   const templateName = text(value.templateName)
   const endedAt = count(value.endedAt)
   const config = readTaskConfigMap(value.config)
+  const retry = readRetryMap(value.retry)
   const containerSessionId = text(value.containerSessionId)
   const resumedFrom = text(value.resumedFrom)
   return {
@@ -415,6 +418,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
     ...endedAt === undefined ? {} : { endedAt },
     ...value.params === undefined ? {} : { params: value.params },
     ...config === undefined ? {} : { config },
+    ...retry === undefined ? {} : { retry },
     ...containerSessionId === undefined ? {} : { containerSessionId },
     ...resumedFrom === undefined ? {} : { resumedFrom },
     tasks,
@@ -446,6 +450,22 @@ function readTaskConfigMap(value: unknown): Record<string, TaskConfigView> | und
     }
   }
   return Object.keys(config).length === 0 ? undefined : config
+}
+
+/**
+ * Narrow a run's resolved retry policies.
+ * @param value - the raw `retry` object.
+ * @returns the entries with a usable attempt count, or `undefined` when there are none.
+ */
+function readRetryMap(value: unknown): Record<string, RetryPolicyView> | undefined {
+  if (!isRecord(value)) return undefined
+  const retry: Record<string, RetryPolicyView> = {}
+  for (const [taskId, entry] of Object.entries(value)) {
+    const policy = readRetryPolicy(entry)
+    if (policy === undefined) continue
+    retry[taskId] = policy
+  }
+  return Object.keys(retry).length === 0 ? undefined : retry
 }
 
 /**

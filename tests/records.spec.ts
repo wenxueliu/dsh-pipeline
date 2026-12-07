@@ -140,3 +140,31 @@ describe('attempts and failures in the projection', () => {
     expect(state.runs[0]?.tasks[0]?.failure).toBeUndefined()
   })
 })
+
+describe('the resolved retry policy a run records', () => {
+  it('carries the policy so a later version cannot rewrite what this run did', () => {
+    const parsed = runRecordSchema.parse({
+      version: 1,
+      runId: 'run-1',
+      templateId: 'tpl-1',
+      templateVersion: 1,
+      retry: { fetch: { maxAttempts: 3, backoffMs: 2_000, maxBackoffMs: 30_000 } },
+    })
+    expect(parsed.retry?.fetch).toEqual({ maxAttempts: 3, backoffMs: 2_000, maxBackoffMs: 30_000 })
+  })
+
+  it('omits the policy for a run recorded before it existed', () => {
+    expect(runRecordSchema.parse({ version: 1, runId: 'run-1', templateId: 'tpl-1', templateVersion: 1 }).retry)
+      .toBeUndefined()
+  })
+
+  it('rejects a policy that reaches outside the schema', () => {
+    expect(runRecordSchema.safeParse({
+      version: 1,
+      runId: 'run-1',
+      templateId: 'tpl-1',
+      templateVersion: 1,
+      retry: { fetch: { maxAttempts: 0, backoffMs: 1, maxBackoffMs: 1 } },
+    }).success).toBe(false)
+  })
+})

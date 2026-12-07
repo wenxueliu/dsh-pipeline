@@ -945,3 +945,71 @@ describe('retry policy in the config view', () => {
     expect(container.textContent).not.toMatch(/\{\w+\}/u)
   })
 })
+
+describe('the retry policy a run actually applied', () => {
+  const withRetry: IndexedRunView = {
+    ...run,
+    status: 'failed',
+    tasks: [
+      { id: 'research', status: 'done', title: 'Research cooling', dependsOn: [], output: 'notes', attempts: 1 },
+      {
+        id: 'draft',
+        status: 'failed',
+        title: 'Draft 800 words',
+        dependsOn: ['research'],
+        attempts: 3,
+        failure: {
+          kind: 'LOOP',
+          severity: 'HIGH',
+          retryable: false,
+          message: 'gave up after 3 attempts',
+          attempt: 3,
+          observedAt: Date.now(),
+        },
+      },
+    ],
+    retry: { draft: { maxAttempts: 3, backoffMs: 1_000, maxBackoffMs: 30_000 } },
+  }
+
+  const open = async (): Promise<HTMLElement> => {
+    catalog.fetchRuns.mockResolvedValue([withRetry])
+    catalog.fetchRunDetail.mockResolvedValue({ run: withRetry })
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template: templates[0],
+      runs: [withRetry],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+    })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId={withRetry.runId} />,
+    )
+    await act(async () => { await Promise.resolve() })
+    return container
+  }
+
+  it('shows the budget the run recorded, not the template\u2019s current one', async () => {
+    const container = await open()
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['runs.colRetry'])
+    expect(text).toContain('×3')
+    expect(text).toContain('wait 1000ms')
+  })
+
+  it('names the budget in the attempt count when the run recorded one', async () => {
+    const container = await open()
+    // "attempt 3 of 3" — the max comes from the recorded policy.
+    expect(container.textContent).toContain('attempt 3 of 3')
+  })
+
+  it('shows a dash rather than inventing a policy for a task that had none', async () => {
+    const container = await open()
+    const rows = [...container.querySelectorAll('tbody tr')]
+    const research = rows.find(row => row.textContent?.includes('research'))
+    // The policy names only `draft`, so `research` must read as unrecorded.
+    expect(research?.textContent).not.toContain('×')
+  })
+
+  it('renders no unfilled placeholder in the retry column', async () => {
+    const container = await open()
+    expect(container.textContent).not.toMatch(/\{\w+\}/u)
+  })
+})

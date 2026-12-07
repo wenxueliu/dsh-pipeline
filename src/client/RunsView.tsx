@@ -14,7 +14,7 @@ import type { Translate } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
-import type { IndexedRunView, RunStatus, TaskConfigView, TemplateVersionView } from './wire.ts'
+import type { IndexedRunView, RetryPolicyView, RunStatus, TaskConfigView, TemplateVersionView } from './wire.ts'
 import { TaskView } from './TaskView.tsx'
 import { AttemptLine, EmptyState, Notice, PageFrame, elapsed, progressOf, runStatusLabel, when } from './ui.tsx'
 
@@ -445,6 +445,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
                 <th scope="col">ID</th>
                 <th scope="col">{t('runs.colStatus')}</th>
                 <th scope="col">{t('runs.colRuntime')}</th>
+                <th scope="col">{t('runs.colRetry')}</th>
                 <th scope="col">{t('dag.dependsOn')}</th>
                 <th scope="col">{t('task.output')}</th>
               </tr>
@@ -463,7 +464,12 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
                     {task.restored === true
                       ? <span className="dsh-pipeline-tag" data-restored="true" title={t('task.restoredHint')}>{t('task.restored')}</span>
                       : null}
-                    <AttemptLine attempts={task.attempts} failure={task.failure} t={t} />
+                    <AttemptLine
+                      attempts={task.attempts}
+                      maxAttempts={detail.retry?.[task.id]?.maxAttempts}
+                      failure={task.failure}
+                      t={t}
+                    />
                   </td>
                   <td>
                     <RuntimeCell
@@ -471,6 +477,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
                       fallback={{ provider: task.agent, model: task.model, agentPreset: task.agentPreset }}
                     />
                   </td>
+                  <td><RetryCell policy={detail.retry?.[task.id]} attempts={task.attempts} t={t} /></td>
                   <td>{task.dependsOn.length === 0 ? '—' : task.dependsOn.join(', ')}</td>
                   <td className="dsh-pipeline-cellText">
                     {task.error === undefined ? null : <span className="dsh-pipeline-error dsh-pipeline-errorCell">{task.error}</span>}
@@ -519,6 +526,34 @@ function RuntimeCell({ config, fallback }: {
       {model === undefined ? null : <span className="dsh-pipeline-mono dsh-pipeline-runtimeModel">{model}</span>}
       {preset === undefined ? null : <span className="dsh-pipeline-tag">{preset}</span>}
       {extras.length === 0 ? null : <span className="dsh-pipeline-runtimeExtra">{extras.join(' · ')}</span>}
+    </span>
+  )
+}
+
+/**
+ * The retry policy a task actually ran under, as the run resolved it.
+ *
+ * A row recorded before policies existed, or a task that authored none, shows a
+ * dash rather than "1 attempt": the catalog cannot tell those two apart, and
+ * inventing a decision the author never made is worse than admitting the gap.
+ * @param props - the recorded policy, the attempts it produced, and the translator.
+ * @returns the policy, or a dash when the run recorded none.
+ */
+function RetryCell({ policy, attempts, t }: {
+  policy: RetryPolicyView | undefined
+  attempts: number | undefined
+  t: Translate
+}) {
+  if (policy === undefined) return <span className="dsh-pipeline-configUnset">—</span>
+  return (
+    <span className="dsh-pipeline-runtime">
+      <span className="dsh-pipeline-mono">{fill(t('runs.retryPolicy'), { n: policy.maxAttempts ?? 1 })}</span>
+      {policy.backoffMs === undefined
+        ? null
+        : <span className="dsh-pipeline-runtimeExtra">{fill(t('runs.retryWait'), { ms: policy.backoffMs })}</span>}
+      {attempts !== undefined && attempts > 1
+        ? <span className="dsh-pipeline-tag">{fill(t('task.attemptCountInferred'), { n: attempts })}</span>
+        : null}
     </span>
   )
 }

@@ -15,7 +15,7 @@
 import type { Translate } from './contract.ts'
 import { fill } from './locales.ts'
 import type { IndexedRunView, IndexedTaskView, TemplateVersionView, TaskConfigView } from './wire.ts'
-import { failureLabel, elapsed, runStatusLabel } from './ui.tsx'
+import { attemptLabel, elapsed, failureLabel, runStatusLabel } from './ui.tsx'
 
 /** Props of the task detail view. */
 export interface TaskViewProps {
@@ -95,7 +95,7 @@ export function TaskView({
             <dd className="dsh-pipeline-mono">
               {task.restored === true
                 ? t('task.restored')
-                : fill(t('task.attemptCountInferred'), { n: task.attempts ?? 1 })}
+                : attemptLabel(t, task.attempts ?? 1, run.retry?.[task.id]?.maxAttempts)}
             </dd>
           </div>
         ) : null}

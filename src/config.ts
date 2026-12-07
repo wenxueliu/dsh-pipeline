@@ -46,13 +46,6 @@ export interface TemplateDefaults {
   retry?: RetryPolicyView | undefined
 }
 
-/** A task's retry policy, flattened for the resolver. */
-export interface RetryDefaults {
-  maxAttempts?: number | undefined
-  backoffMs?: number | undefined
-  maxBackoffMs?: number | undefined
-}
-
 /** Where one resolved field came from, for the config view. */
 export type ConfigLayer = 'plugin' | 'template' | 'task' | 'run'
 
@@ -159,18 +152,6 @@ export function agentOptionsOf(runtime: TaskRuntimeConfig): {
     ...runtime.maxTokens === undefined ? {} : { maxTokens: runtime.maxTokens },
   }
   return Object.keys(options).length === 0 ? undefined : options
-}
-
-/**
- * Report whether a task carries its own retry policy.
- *
- * Retry is not a runtime knob — it never reaches the child Session — so it stays
- * out of {@link TaskRuntimeConfig} and gets its own answer for the config view.
- * @param task - the task definition.
- * @returns the authored policy, or `undefined` when the task declares none.
- */
-export function authoredRetry(task: TaskDefinition): RetryPolicyView | undefined {
-  return task.retry
 }
 
 /**

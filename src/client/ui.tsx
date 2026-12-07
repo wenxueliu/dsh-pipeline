@@ -55,6 +55,23 @@ export function failureLabel(t: Translate, failure: FailureView): string {
 }
 
 /**
+ * Say which attempt a task is on.
+ *
+ * The budget is only named when the run recorded one: "attempt 2 of 4" is more
+ * useful than "attempt 2", but inventing the 4 for a row that never recorded a
+ * policy would be a fabricated fact.
+ * @param t - translator.
+ * @param attempts - attempts used so far.
+ * @param maxAttempts - the recorded budget, when there is one.
+ * @returns the localized phrase.
+ */
+export function attemptLabel(t: Translate, attempts: number, maxAttempts: number | undefined): string {
+  return maxAttempts !== undefined && maxAttempts > 1
+    ? fill(t('task.attemptCount'), { n: attempts, max: maxAttempts })
+    : fill(t('task.attemptCountInferred'), { n: attempts })
+}
+
+/**
  * A compact attempt and failure line for a table cell.
  *
  * The status word alone cannot say "tried twice, then gave up" or "skipped
@@ -63,8 +80,10 @@ export function failureLabel(t: Translate, failure: FailureView): string {
  * @param props - the task's attempt count and envelope, plus the translator.
  * @returns the line, or nothing when the first attempt settled normally.
  */
-export function AttemptLine({ attempts, failure, t }: {
+export function AttemptLine({ attempts, maxAttempts, failure, t }: {
   attempts?: number | undefined
+  /** The budget the run recorded for this task, when it recorded one. */
+  maxAttempts?: number | undefined
   failure?: FailureView | undefined
   t: Translate
 }) {
@@ -72,7 +91,7 @@ export function AttemptLine({ attempts, failure, t }: {
   if (count <= 1 && failure === undefined) return null
   return (
     <span className="dsh-pipeline-attempts">
-      {count > 1 ? <span className="dsh-pipeline-tag">{fill(t('task.attemptCountInferred'), { n: count })}</span> : null}
+      {count > 1 ? <span className="dsh-pipeline-tag">{attemptLabel(t, count, maxAttempts)}</span> : null}
       {failure === undefined
         ? null
         : (
