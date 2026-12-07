@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest'
 import { declinedError, reviewDraft } from '../src/confirm.ts'
 import { PipelineError } from '../src/errors.ts'
-import { outputWarning, parallelWarning, renderDraftMarkdown } from '../src/preview.ts'
+import { gateWarning, outputWarning, parallelWarning, renderDraftMarkdown } from '../src/preview.ts'
 import type { TemplateDraft } from '../src/preview.ts'
 
 const draft = (overrides: Partial<TemplateDraft> = {}): TemplateDraft => ({
@@ -175,6 +175,23 @@ describe('renderDraftMarkdown', () => {
     expect(markdown).toContain('compare A \\| B')
   })
 
+  it('marks a gated task in the table and explains what the gate holds', () => {
+    const markdown = renderDraftMarkdown({
+      name: 'ship',
+      tasks: [
+        { id: 'design', do: 'Write the design', human: true },
+        { id: 'build', do: 'Build it', depends_on: ['design'] },
+      ],
+    }, { version: 1 })
+    expect(markdown).toContain('| waits for you |')
+    expect(markdown).toContain('**Human gates.** `design`.')
+    expect(markdown).toContain('Sending work back reruns that task and everything downstream of it.')
+  })
+
+  it('says nothing about gates when the draft declares none', () => {
+    expect(renderDraftMarkdown(draft(), { version: 1 })).not.toContain('**Human gates.**')
+  })
+
   it('lists the warnings it is given', () => {
     const markdown = renderDraftMarkdown(draft(), { version: 1 }, ['they all start at once'])
     expect(markdown).toContain('**Before you approve:**')
@@ -198,5 +215,23 @@ describe('draft warnings', () => {
   it('flags tasks with no stated output, but not a template that states none anywhere', () => {
     expect(outputWarning([{ id: 'a', do: 'x', output: 'notes' }, { id: 'b', do: 'y' }]))?.toContain('`b`')
     expect(outputWarning([{ id: 'a', do: 'x' }, { id: 'b', do: 'y' }])).toBeUndefined()
+  })
+
+  it('notes a gate that releases nothing, because approving it changes nothing', () => {
+    expect(gateWarning([
+      { id: 'design', do: 'x', human: true },
+      { id: 'build', do: 'y' },
+    ]))?.toContain('`design`')
+  })
+
+  it('keeps a gate with a dependent quiet', () => {
+    expect(gateWarning([
+      { id: 'design', do: 'x', human: true },
+      { id: 'build', do: 'y', depends_on: ['design'] },
+    ])).toBeUndefined()
+  })
+
+  it('says nothing about a graph with no gate', () => {
+    expect(gateWarning([{ id: 'a', do: 'x' }, { id: 'b', do: 'y', depends_on: ['a'] }])).toBeUndefined()
   })
 })

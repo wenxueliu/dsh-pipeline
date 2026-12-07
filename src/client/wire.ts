@@ -9,8 +9,11 @@
  */
 
 /** Task lifecycle, as recorded. */
-export type TaskStatus = 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped'
-/** Run state carried by the projection; the view-only `interrupted` never crosses the wire. */
+export type TaskStatus = 'pending' | 'in_progress' | 'awaiting_human' | 'done' | 'failed' | 'skipped'
+/**
+ * Run state carried by the projection; the view-only `interrupted` and
+ * `awaiting_human` never cross the wire — `gates` is what says a run is waiting.
+ */
 export type RunStatus = 'running' | 'succeeded' | 'failed' | 'aborted'
 
 /** The classified envelope behind one failed attempt, as the Host records it. */
@@ -51,6 +54,19 @@ export interface TaskView {
   failure?: FailureView
   /** Set when a resumed run adopted this task's output instead of running it. */
   restored?: boolean
+  /** The rework round this task is on; absent reads as round 1. */
+  round?: number
+  /** Whether the template declared a human gate on this task. */
+  human?: boolean
+}
+
+/** One gate holding a run, as the wire view reports it. */
+export interface GateView {
+  taskId: string
+  title?: string
+  round: number
+  /** Where the work may be sent back to: the task itself and its ancestors. */
+  targets: string[]
 }
 
 /** One projected run. */
@@ -64,6 +80,8 @@ export interface RunView {
   /** The earlier run this one continues, when it was started by resume. */
   resumedFrom?: string
   tasks: TaskView[]
+  /** Every gate holding the run, in task order; absent when none is open. */
+  gates?: GateView[]
 }
 
 /** The projection's wire view. */
@@ -91,6 +109,8 @@ export interface TaskDefinitionView {
   output?: string
   /** Retry policy for this task; overrides the version's shared policy. */
   retry?: RetryPolicyView
+  /** Whether this task opens a human gate in front of its dependents. */
+  human?: boolean
 }
 
 /** A retry policy, as the browser reads it. */
@@ -166,6 +186,10 @@ export interface IndexedTaskView {
   failure?: FailureView
   /** Set when a resumed run adopted this task's output instead of executing it. */
   restored?: boolean
+  /** The rework round this task is on; absent reads as round 1. */
+  round?: number
+  /** Whether the template declared a human gate on this task. */
+  human?: boolean
 }
 
 /** One run of the host-wide catalog. */
@@ -229,7 +253,7 @@ export interface StagedPreviewView {
   }
 }
 
-const TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'in_progress', 'done', 'failed', 'skipped'])
+const TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'in_progress', 'awaiting_human', 'done', 'failed', 'skipped'])
 const RUN_STATUSES: ReadonlySet<string> = new Set(['running', 'succeeded', 'failed', 'aborted'])
 const FAILURE_KINDS: ReadonlySet<string> = new Set(['HARD', 'SILENT', 'CASCADE', 'LOOP'])
 const FAILURE_SEVERITIES: ReadonlySet<string> = new Set(['LOW', 'MEDIUM', 'HIGH'])
@@ -267,6 +291,7 @@ function readRun(value: unknown): RunView | undefined {
       if (task !== undefined) tasks.push(task)
     }
   }
+  const gates = readGates(value.gates)
   return {
     runId,
     templateId,
@@ -276,7 +301,32 @@ function readRun(value: unknown): RunView | undefined {
     ...endedAt === undefined ? {} : { endedAt },
     ...resumedFrom === undefined ? {} : { resumedFrom },
     tasks,
+    ...gates.length === 0 ? {} : { gates },
   }
+}
+
+/**
+ * Narrow the gates holding a run.
+ * @param value - the raw `gates` array.
+ * @returns the gates with a usable task and round; empty when there are none.
+ */
+function readGates(value: unknown): GateView[] {
+  if (!Array.isArray(value)) return []
+  const gates: GateView[] = []
+  for (const entry of value) {
+    if (!isRecord(entry)) continue
+    const taskId = text(entry.taskId)
+    const round = count(entry.round)
+    if (taskId === undefined || round === undefined) continue
+    const title = text(entry.title)
+    gates.push({
+      taskId,
+      round,
+      targets: strings(entry.targets),
+      ...title === undefined ? {} : { title },
+    })
+  }
+  return gates
 }
 
 /**
@@ -320,6 +370,7 @@ function readTask(value: unknown): TaskView | undefined {
   const endedAt = count(value.endedAt)
   const attempts = count(value.attempts)
   const failure = readFailure(value.failure)
+  const round = count(value.round)
   return {
     id,
     status: status as TaskStatus,
@@ -334,6 +385,8 @@ function readTask(value: unknown): TaskView | undefined {
     ...attempts === undefined ? {} : { attempts },
     ...failure === undefined ? {} : { failure },
     ...value.restored === true ? { restored: true } : {},
+    ...round === undefined ? {} : { round },
+    ...value.human === true ? { human: true } : {},
   }
 }
 
@@ -359,6 +412,7 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
   const attempts = count(value.attempts)
   const attemptSessions = strings(value.attemptSessions)
   const failure = readFailure(value.failure)
+  const round = count(value.round)
   return {
     id,
     status: status as TaskStatus,
@@ -376,6 +430,8 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
     ...attemptSessions.length === 0 ? {} : { attemptSessions },
     ...failure === undefined ? {} : { failure },
     ...value.restored === true ? { restored: true } : {},
+    ...round === undefined ? {} : { round },
+    ...value.human === true ? { human: true } : {},
   }
 }
 
@@ -516,6 +572,7 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
       ...agentPreset === undefined ? {} : { agentPreset },
       ...output === undefined ? {} : { output },
       ...retry === undefined ? {} : { retry },
+      ...entry.human === true ? { human: true } : {},
     })
   }
   if (tasks.length === 0) return undefined

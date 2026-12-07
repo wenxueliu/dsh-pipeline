@@ -38,6 +38,28 @@ _Avoid_: prerequisite, blocker
 The fresh Session created to execute one task. It sees none of the conversation and receives only its instruction, the run parameters, and its upstream tasks' outputs.
 _Avoid_: subagent, worker, agent
 
+**Human gate**:
+A property of one task: its work still runs, but the run does not continue past
+it until a person approves the output or sends the work back. Absent means the
+node releases its dependents by itself.
+_Avoid_: approval step, checkpoint, manual stage
+
+**Gate decision**:
+The person's settlement of one gate — approve, or send the work back to a named
+task with a reason. It is recorded as its own append-only act, not as a state of
+the gated task.
+_Avoid_: approval (that is the draft review before a durable write), confirmation
+
+**Send back**:
+Ending a gate by returning work to an earlier task: the target and every task
+downstream of it are reset into a new round.
+_Avoid_: rollback, revert, retry (that repeats one task inside a run)
+
+**Rework round**:
+How many times a task has been sent back and re-run, one-based; a round is not
+an attempt, and being sent back does not spend the retry budget.
+_Avoid_: iteration, cycle, attempt
+
 **Restored task**:
 A task a resumed run did not execute again: it inherits the earlier run's recorded output verbatim, and the run marks it so a reader can tell adopted work from fresh work.
 _Avoid_: cached, reused, skipped (that means it never ran)
@@ -77,6 +99,12 @@ _Avoid_: error type, status
 **Resume**:
 Continuing a terminal run as a new run that re-executes only the tasks that did not finish and adopts every finished task's output as it was.
 _Avoid_: retry (that repeats one task inside a run), replay (that would redo finished work), continue
+
+**Run re-entry**:
+Rebuilding the scheduler of a run that was holding at a gate when the process
+restarted, from the run's own recorded state and under the same run id, so the
+gate can still be settled and the finished work is not paid for twice.
+_Avoid_: resume (that starts a new run), restart, replay
 
 **Agent preset**:
 A named child composition — tools, skills, and prompt sections — that a task's child Session can adopt.

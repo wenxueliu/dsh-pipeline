@@ -136,8 +136,41 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
-.dsh-pipeline-status[data-status='aborted'] {
+.dsh-pipeline-status[data-status='aborted'],
+.dsh-pipeline-status[data-status='interrupted'] {
   color: var(--dsw-alias-state-warn-primary);
+}
+
+/* A waiting gate is a decision owed by the reader, not a fault: it borrows the
+   warn tone so it stands out, and the ⏸ glyph carries the meaning without it. */
+.dsh-pipeline-status[data-status='awaiting_human'],
+.dsh-pipeline-task[data-status='awaiting_human'] .dsh-pipeline-taskIcon {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.dsh-pipeline-task[data-status='awaiting_human'] .dsh-pipeline-taskTitle {
+  font-weight: 600;
+}
+
+.dsh-pipeline-gate {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 2px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--dsw-alias-state-warn-primary);
+  background: var(--dsw-alias-bg-overlay);
+  border-radius: var(--dsw-radius-xs);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dsh-pipeline-gateTargets {
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  font-size: 10px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow-wrap: anywhere;
 }
 
 .dsh-pipeline-tasks {
@@ -435,6 +468,7 @@
 .dsh-pipeline-dagLegendItem[data-status='done'] { color: var(--dsw-alias-state-success-primary); }
 .dsh-pipeline-dagLegendItem[data-status='failed'] { color: var(--dsw-alias-state-error-primary); }
 .dsh-pipeline-dagLegendItem[data-status='skipped'] { color: var(--dsw-alias-state-warn-primary); }
+.dsh-pipeline-dagLegendItem[data-status='awaiting_human'] { color: var(--dsw-alias-state-warn-primary); }
 
 .dsh-pipeline-dagNote {
   color: var(--dsw-alias-label-quaternary);
@@ -577,11 +611,17 @@
 .dsh-pipeline-dagNode[data-status='done'] .dsh-pipeline-dagNodeBox { stroke: var(--dsw-alias-state-success-primary); }
 .dsh-pipeline-dagNode[data-status='failed'] .dsh-pipeline-dagNodeBox { stroke: var(--dsw-alias-state-error-primary); }
 .dsh-pipeline-dagNode[data-status='in_progress'] .dsh-pipeline-dagNodeBox { stroke: var(--dsw-alias-state-business-primary); }
+/* Dashed: the node is finished, but its release is not the graph's to decide. */
+.dsh-pipeline-dagNode[data-status='awaiting_human'] .dsh-pipeline-dagNodeBox {
+  stroke: var(--dsw-alias-state-warn-primary);
+  stroke-dasharray: 4 3;
+}
 
 .dsh-pipeline-dagDot { fill: var(--dsw-alias-label-tertiary); }
 .dsh-pipeline-dagNode[data-status='done'] .dsh-pipeline-dagDot { fill: var(--dsw-alias-state-success-primary); }
 .dsh-pipeline-dagNode[data-status='failed'] .dsh-pipeline-dagDot { fill: var(--dsw-alias-state-error-primary); }
 .dsh-pipeline-dagNode[data-status='in_progress'] .dsh-pipeline-dagDot { fill: var(--dsw-alias-state-business-primary); }
+.dsh-pipeline-dagNode[data-status='awaiting_human'] .dsh-pipeline-dagDot { fill: var(--dsw-alias-state-warn-primary); }
 
 .dsh-pipeline-dagState {
   fill: var(--dsw-alias-label-tertiary);
@@ -599,6 +639,13 @@
   fill: var(--dsw-alias-label-tertiary);
   font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
   font-size: 9px;
+}
+
+.dsh-pipeline-dagRound {
+  fill: var(--dsw-alias-state-warn-primary);
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  font-size: 9px;
+  font-weight: 600;
 }
 
 .dsh-pipeline-dagEmpty {

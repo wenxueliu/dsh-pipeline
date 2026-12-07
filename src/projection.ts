@@ -9,7 +9,8 @@ import { z } from 'zod'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { pluginRecordOf } from '@deepseek-ai/dsh-session'
-import { runRecordSchema, runStatusRecordSchema, taskRecordSchema } from './records.ts'
+import { gateRecordSchema, runRecordSchema, runStatusRecordSchema, taskRecordSchema } from './records.ts'
+import type { GateView } from './types.ts'
 
 /** Runs retained per Session; older runs fall out of memory-only projection state. */
 const MAX_RUNS = 50
@@ -28,7 +29,7 @@ const failureEnvelopeSchema = z.object({
 
 const taskViewSchema = z.object({
   id: z.string().min(1),
-  status: z.enum(['pending', 'in_progress', 'done', 'failed', 'skipped']),
+  status: z.enum(['pending', 'in_progress', 'awaiting_human', 'done', 'failed', 'skipped']),
   /** Display name; absent for runs recorded before it was written. */
   title: z.string().optional(),
   /** Task ids this task waits for; absent in runs recorded before v2. */
@@ -50,6 +51,18 @@ const taskViewSchema = z.object({
   failure: failureEnvelopeSchema.optional(),
   /** Set when a resumed run adopted this task's output instead of running it. */
   restored: z.boolean().optional(),
+  /** Rework round this task is on; absent reads as round 1. */
+  round: z.number().int().positive().optional(),
+  /** Whether the task opens a human gate. */
+  human: z.boolean().optional(),
+})
+
+/** One gate holding a run, as the wire view reports it. */
+const gateViewSchema = z.object({
+  taskId: z.string().min(1),
+  title: z.string().optional(),
+  round: z.number().int().positive(),
+  targets: z.array(z.string().min(1)),
 })
 
 const runViewSchema = z.object({
@@ -63,6 +76,12 @@ const runViewSchema = z.object({
   /** The earlier run this one continues, when it was started by resume. */
   resumedFrom: z.string().min(1).optional(),
   tasks: z.array(taskViewSchema),
+  /**
+   * Every gate currently holding this run. A run whose only outstanding work is
+   * a gate stays `running` on the wire — it has not settled — but this is what
+   * says why it is not moving.
+   */
+  gates: z.array(gateViewSchema).optional(),
 })
 
 /** Projected task state. */
@@ -122,11 +141,55 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
     ...attempts === undefined ? {} : { attempts },
     ...failure === undefined ? {} : { failure },
     ...data.restored === undefined ? {} : { restored: data.restored },
+    ...data.round === undefined ? {} : { round: data.round },
+    ...data.human === undefined ? {} : { human: data.human },
   }
   if (data.status === 'in_progress' && previousStartedAt === undefined) next.startedAt = time
   if (TERMINAL.has(data.status)) next.endedAt = time
   else if (previousEndedAt !== undefined && !reopened) next.endedAt = previousEndedAt
   return index < 0 ? [...tasks, next] : tasks.map((task, position) => position === index ? next : task)
+}
+
+/**
+ * The gates a run is holding, derived from its tasks.
+ *
+ * Derived rather than folded from the gate records: a gate exists exactly while
+ * its task reads `awaiting_human`, and an approval or a return moves that task's
+ * status, so the two can never disagree because only one of them is stored.
+ * @param tasks - the run's projected tasks.
+ * @returns one entry per gated task, in task order.
+ */
+function gatesOf(tasks: readonly ProjectedTask[]): GateView[] {
+  const gated = tasks.filter(task => task.status === 'awaiting_human')
+  if (gated.length === 0) return []
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  return gated.map(task => ({
+    taskId: task.id,
+    ...task.title === undefined ? {} : { title: task.title },
+    round: task.round ?? 1,
+    // The person may act on the gated task itself or on anything it was built
+    // from; `depends_on` is the only edge a recorded run carries.
+    targets: ancestryOf(task.id, byId),
+  }))
+}
+
+/**
+ * A task followed by its ancestors, nearest first.
+ * @param taskId - the gated task.
+ * @param byId - every task of the run.
+ * @returns candidate send-back targets.
+ */
+function ancestryOf(taskId: string, byId: ReadonlyMap<string, ProjectedTask>): string[] {
+  const order: string[] = [taskId]
+  const seen = new Set(order)
+  for (let index = 0; index < order.length; index += 1) {
+    for (const dependency of byId.get(order[index] ?? '')?.depends_on ?? []) {
+      if (seen.has(dependency)) continue
+      seen.add(dependency)
+      order.push(dependency)
+    }
+  }
+  return order
 }
 
 /**
@@ -160,10 +223,20 @@ export function foldRecord(state: PipelineState, type: string, data: unknown, ti
     const run = state.runs[index]
     if (run === undefined) return state
     const tasks = foldTask(run.tasks, record, time)
+    const gates = gatesOf(tasks)
+    const next: ProjectedRun = { ...run, tasks, ...gates.length === 0 ? {} : { gates } }
+    if (gates.length === 0) delete next.gates
     return {
       ...state,
-      runs: state.runs.map((item, position) => position === index ? { ...run, tasks } : item),
+      runs: state.runs.map((item, position) => position === index ? next : item),
     }
+  }
+  if (type === 'plugin:dsh-pipeline/gate') {
+    // Validated so a malformed decision record is dropped rather than trusted;
+    // the run's own state already reflects whatever the decision did.
+    const { data: record } = gateRecordSchema.safeParse(data)
+    if (record === undefined) return state
+    return state
   }
   if (type === 'plugin:dsh-pipeline/status') {
     const { data: record } = runStatusRecordSchema.safeParse(data)
@@ -189,9 +262,9 @@ export function createProjection(): ProjectionDefinition<'pipeline', PipelineSta
 } {
   return {
     key: 'pipeline',
-    // 5: task views carry attempts and the classified failure, and a run its
-    // `resumedFrom`, so a retried or adopted node reads as what it is.
-    stateVersion: 5,
+    // 6: a run reports the human gates holding it, and each task its rework round,
+    // so a run waiting on a person reads as waiting rather than as unfinished.
+    stateVersion: 6,
     stateSchema,
     wire: {
       viewSchema: stateSchema.omit({ sessionId: true, inherited: true }),

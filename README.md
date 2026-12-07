@@ -215,6 +215,42 @@ The checkpoint is the task boundary, not a cursor inside a task: the only state 
 
 The resumed outputs come from the owning Session's projection — the untruncated record. The catalog's 8 000-character clamp is for display and is never a resume source. A resume is refused for: a run still live in this process; a `succeeded` run (that is `start`); a different `params` or version (a changed input would silently invalidate the adopted outputs); a template that was archived meanwhile; and tasks outside the projection's window. **Nothing resumes automatically** — a restart still closes a `running` row as `aborted`, and whether to spend the money again is yours.
 
+### A human gate stops the run for a person, and can send work back
+
+A node may declare `human: true`. The node still runs in its own child Session — the gate is not a pause inside a task but a hold in front of its dependents. When it finishes, the run stops there: the task reads **Awaiting you**, its output is already recorded, and every task after it stays pending.
+
+```sh
+pipeline_template { "action": "preview", "name": "design-chain", ...
+  "tasks": [
+    { "id": "architecture", "do": "Write the architecture" },
+    { "id": "design-review", "do": "Review it", "depends_on": ["architecture"] },
+    { "id": "implementation-design", "do": "Write the implementation design", "depends_on": ["design-review"], "human": true },
+    { "id": "implementation", "do": "Implement it", "depends_on": ["implementation-design"] } ] }
+```
+
+The gate is normally settled by a card in the conversation, not by the model: it shows the gated task's output and offers **Approve and continue**, or **Send back to *task*** — one option per node the gated task was built from — plus a second question for the reason. The answer lands directly on the scheduler; the model is not asked and cannot decide on the user's behalf.
+
+Sending work back resets that task **and every task downstream of it** into a new **round**: outputs cleared, attempt counters zeroed, status back to pending. Everything downstream was derived from the output being replaced, so keeping any of it would let stale work pass a later gate. The rerun receives the reason, the round, and the gated task's output as the person saw it:
+
+```json
+{ "do": "...", "input": { "params": { }, "upstream": { }, "rework": {
+  "round": 2, "sentBackFrom": "implementation-design",
+  "feedback": "the capacity table assumes the old concurrency model",
+  "finding": "…the gated task's output at that moment…" } }, "output": "..." }
+```
+
+A round is not an attempt: a retry spends the node's attempt budget, a send-back does not touch it. A run holding at a gate reports `awaiting_human` and lists its `gates` with each gate's `targets`, so a card that could not be shown can still be settled through the tools:
+
+```sh
+pipeline_run { "action": "approve", "run_id": "run-abc123", "task_id": "implementation-design" }
+pipeline_run { "action": "rework", "run_id": "run-abc123", "task_id": "implementation-design",
+               "target": "architecture", "feedback": "the capacity table is wrong" }
+```
+
+A gate holds no concurrency slot, no model call, and no attempt, so waiting costs nothing however long it takes — and it survives a restart: the startup repair leaves a parked run alone, and the next decision rebuilds the scheduler from the run's own recorded state under the same run id, with finished tasks replayed and nothing re-executed. A gated run cannot be resumed, because it has not stopped.
+
+If no card could be shown — no `userQuestions` service, a caller that is not a live root agent, a dismissed panel — the gate stays **open**. Nothing is ever released by default.
+
 Set these on the `pipeline` row in `cordis.yml`. Providers named in a template must be registered on the host, otherwise `startRun` fails with `PIPELINE_PROVIDER_UNAVAILABLE` before any task starts. `defaultProvider` names that registered Session provider: `spawn` is the plain new-Session backend, while ACP-backed providers launch an external agent (Codex, Claude Code) and exchange text. Naming `model` on a provider without model support fails with `PIPELINE_CAPABILITY_UNAVAILABLE`.
 
 ## Tools
@@ -227,7 +263,7 @@ The catalog is manageable without leaving the conversation:
 - **`archive` retires a template instead of deleting it.** A recorded run names its template, so a removed row would leave that reference dangling; archiving keeps every version and every run readable, hides the template from `list` by default, and refuses both new runs and new versions until it is restored. It needs the same blocking confirmation a create does. `unarchive` restores it and asks nobody, because restoring access is never the risky direction.
 - **`update` changes metadata only** — name and description, keeping the id so every run stays linked. An empty `description` clears the field. The task graph is immutable per version: changing it is not an update but a new version, which is exactly the append path. A template the model would otherwise silently rename or retire is never touched without that review.
 
-`pipeline_run` — `start` / `get` / `list` / `resume` / `abort` / `delete`. `start` returns immediately with the run id; tasks keep running in the background, so the model polls `get` until the status is `succeeded`, `failed`, `aborted`, or `interrupted`. A task's `output` and `error` appear in the same result, along with its `attempts` and its `failure` envelope. `resume` continues a terminal run as a new one (see below).
+`pipeline_run` — `start` / `get` / `list` / `resume` / `abort` / `delete` / `approve` / `rework`. `start` returns immediately with the run id; tasks keep running in the background, so the model polls `get` until the status is `succeeded`, `failed`, `aborted`, `interrupted`, or `awaiting_human`. A task's `output` and `error` appear in the same result, along with its `attempts`, its `round`, and its `failure` envelope. `resume` continues a terminal run as a new one; `approve` and `rework` settle a human gate when no card could be shown (see below).
 
 Each task prompt is JSON shaped like harness_framework's:
 
@@ -235,7 +271,9 @@ Each task prompt is JSON shaped like harness_framework's:
 { "do": "...", "input": { "params": { }, "upstream": { "<taskId>": "<output>" } }, "output": "..." }
 ```
 
-A task may carry its own runtime configuration — `agent`, `model`, `reasoning_effort`, `max_tokens`, `agent_preset`, and `retry` — and a create may carry a `defaults` object with the same fields minus `agent`. Every field is optional; see [how a task resolves its configuration](#how-a-task-resolves-its-configuration) for what an omitted field falls back to. Because each task runs in its own Session, two nodes of one template can run on two different models.
+A task sent back to also receives `input.rework` — the round, the task the decision came from, the person's reason, and that task's output at the moment of the decision. Nothing else about the prompt changes, so a template that never uses a gate keeps exactly the prompt it always had.
+
+A task may carry its own runtime configuration — `agent`, `model`, `reasoning_effort`, `max_tokens`, `agent_preset`, `retry`, and the `human` gate flag — and a create may carry a `defaults` object with the same fields minus `agent` and `human`. Every field is optional; see [how a task resolves its configuration](#how-a-task-resolves-its-configuration) for what an omitted field falls back to. Because each task runs in its own Session, two nodes of one template can run on two different models.
 
 ## State
 
@@ -352,19 +390,19 @@ dsh-pipeline is a port of harness_framework, but **only the scheduling core was 
 | **Task-scoped detail page (attempts, events, artifacts)** | ✅ | ❌ one DAG + one table per run |
 | Retry / Attempts | ✅ Watchdog | ✅ opt-in `retry` per task or on `defaults`; a fresh child Session per attempt; host ceiling |
 | Failure taxonomy | ✅ six kinds | ⚠️ four observable kinds: `HARD`, `SILENT`, `CASCADE`, `LOOP` (no `PARTIAL`/`CONTRADICTION`/`CONTEXT` — nothing here can observe them) |
-| Recovery policy (PRIMARY/NARROWED/DEGRADED/HUMAN) | ✅ | ❌ |
+| Recovery policy (PRIMARY/NARROWED/DEGRADED/HUMAN) | ✅ | ⚠️ the `HUMAN` arm: a task with `human: true` holds the run until a person approves or sends the work back; no automatic narrowing/primary fallback |
 | Budgets and circuit breakers | ✅ tokens/cost/tool calls/wall clock | ❌ per-task timeout only |
 | Checkpoint / resume | ✅ versioned checkpoints | ⚠️ `pipeline_run` `resume` finishes a terminal run as a new run over its `done` tasks; a restart still leaves `interrupted` until someone resumes it |
-| Pause / resume | ✅ control API | ❌ abort only |
-| Evaluator / review loop | ✅ | ❌ |
-| Completion contract / artifact checks | ✅ required_artifacts/gates | ❌ `output` is a hint, never verified |
+| Pause / resume | ✅ control API | ⚠️ a declared human gate parks the run indefinitely (no slot, no timeout, survives a restart); there is no ad-hoc pause, and abort is otherwise the only stop |
+| Evaluator / review loop | ✅ | ⚠️ a human gate plus send-back is a review loop with a person as the evaluator; nothing scores output automatically |
+| Completion contract / artifact checks | ✅ required_artifacts/gates | ⚠️ `output` is a hint, never verified; a gate verifies nothing either — it only requires a person's decision |
 | Idempotency / compensation tasks | ✅ side-effects ledger | ❌ |
 | ChangeSet / incremental invalidation | ✅ | ❌ |
 | Dynamic task proposals | ✅ proposal protocol | ❌ |
 | Workspace isolation | ✅ worktree / controlled copy | ❌ uses the caller's cwd |
 | fan-in | ⚠️ limited | ❌ |
 
-In one sentence: **a working DAG executor with the reliability core in place, not a full orchestration control plane.** Retry, resume, and a failure taxonomy now share one state model — a task owns attempts, each attempt owns a classified envelope, and a resume adopts finished outputs into a new run. What is still missing is budgets and circuit breakers, and the collaboration layer (proposals / change sets / evaluator loops).
+In one sentence: **a working DAG executor with the reliability core in place, not a full orchestration control plane.** Retry, resume, human gates, and a failure taxonomy now share one state model — a task owns attempts, each attempt owns a classified envelope, a resume adopts finished outputs into a new run, and a gate hands one node's output to a person who can approve it or send it back into a new round. What is still missing is budgets and circuit breakers, and the collaboration layer (proposals / change sets / automatic evaluation).
 
 ## The host catalog
 

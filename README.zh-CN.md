@@ -216,6 +216,42 @@ pipeline_run { "action": "resume", "run_id": "run-abc123" }   # 新 run，继承
 
 继承的输出取自所属会话的 projection，也就是**未截断**的记录。目录里那份 8000 字符截断只用于展示，永远不作为恢复来源。以下情况会拒绝恢复：run 在本进程里仍存活；run 已经 `succeeded`（那是 `start`）；`params` 或版本不同（输入变了却继承旧输出，等于悄悄让输出失效）；模板期间被归档；任务超出 projection 的保留窗口。**没有任何自动恢复**——重启仍然把 `running` 行收成 `aborted`，要不要再花这笔钱由人决定。
 
+### 人工门：停下来等人，并且可以把工作退回去
+
+模板里的节点可以声明 `human: true`。这个节点照常在独立子会话里执行——人工门不是任务内部的暂停，而是挡在它下游节点前面的一道闸。它做完后运行就停在这里：节点显示**等待你确认**，产出已经记录在案，它之后的节点仍是等待中。
+
+```sh
+pipeline_template { "action": "preview", "name": "design-chain", ...
+  "tasks": [
+    { "id": "architecture", "do": "写架构设计" },
+    { "id": "design-review", "do": "评审它", "depends_on": ["architecture"] },
+    { "id": "implementation-design", "do": "写实现设计", "depends_on": ["design-review"], "human": true },
+    { "id": "implementation", "do": "实现", "depends_on": ["implementation-design"] } ] }
+```
+
+这道门通常由对话里的卡片来结算，而不是由模型决定：卡片展示该节点的产出，给出**通过并继续**，或**退回至某个节点**——被它依赖的每个节点各列一项——外加第二个问题写清理由。答复直接落到调度器上；不询问模型，模型也不能替用户决定。
+
+退回会把目标节点**以及它下游的所有节点**重置进一个新的**轮次**：清空产出、尝试次数归零、状态回到等待中。下游的一切都建立在被替换掉的产出之上，留下任何一份都会让过时的工作通过后面的门。重跑会收到理由、轮次，以及那个节点在做决定那一刻的产出：
+
+```json
+{ "do": "...", "input": { "params": { }, "upstream": { }, "rework": {
+  "round": 2, "sentBackFrom": "implementation-design",
+  "feedback": "容量表按的是老的并发模型",
+  "finding": "……被评审节点当时的产出……" } }, "output": "..." }
+```
+
+轮次不是尝试次数：重试消耗节点的尝试预算，退回完全不碰它。停在门上的运行报告 `awaiting_human`，并在 `gates` 里列出每道门的 `targets`——卡片没能显示时，仍然可以通过工具结算：
+
+```sh
+pipeline_run { "action": "approve", "run_id": "run-abc123", "task_id": "implementation-design" }
+pipeline_run { "action": "rework", "run_id": "run-abc123", "task_id": "implementation-design",
+               "target": "architecture", "feedback": "容量表算错了" }
+```
+
+门不占并发槽、不发模型请求、不消耗尝试次数，所以等多久都不花钱；它也能跨重启存活：启动修复不会动停在门上的 run，下一次决定会用运行自己记录的状态在同一个 run id 下重建调度器，已完成的任务原样回放、不重跑。停在门上的 run 不能 resume——它并没有停下。
+
+卡片没能显示时——没有 `userQuestions` 服务、调用方不是 live root agent、面板被关掉——门保持**开着**。任何情况下都不会默认放行。
+
 ## 工具
 
 `pipeline_template` — `preview` / `create` / `list` / `get` / `update` / `archive` / `unarchive`。**创作是两步**：`preview` 只校验、不写盘，一次返回全部 `violations`（带路径，如 `tasks[2].depends_on[0]: unknown task "reserch" (did you mean "research"?)`）、非阻断的 `warnings`，以及渲染好的 `markdown` 摘要；`create` 对同一份参数重新校验，然后**阻塞**等待用户在一张审阅卡片上点 **Create** 才落盘，用户选 **Keep editing** 时把反馈作为错误返回给模型。没有 `userQuestions` 服务、或调用方不是 live root agent 时一律拒绝，而不是放行。不带 `template_id` 的 create 会新建一个模板；带 `template_id` 时则追加一个版本，并保持早先版本不变。校验会拒绝空任务列表、重复 id、未知依赖或自依赖、环，以及这台宿主跑不起来的 provider/preset 组合。
@@ -291,7 +327,7 @@ run 能回到它来自的模板——列表里的模板名和运行详情上的�
 模板版本与 run 都画成分层依赖图：
 
 - **分层布局** —— 根节点在第一层，每条边都指向更靠后的层，因此图从左到右（或从上到下）读，同一层内不交叉；扇出与汇合都能画。
-- **状态不只靠颜色** —— 每个节点都带符号（`○` 等待、`◐` 执行中、`●` 完成、`✕` 失败、`⤼` 跳过）和本地化文案。指向“执行中”节点的边用流动虚线，表示数据正在流动。
+- **状态不只靠颜色** —— 每个节点都带符号（`○` 等待、`◐` 执行中、`⏸` 等待你确认、`●` 完成、`✕` 失败、`⤼` 跳过）和本地化文案。指向“执行中”节点的边用流动虚线，表示数据正在流动。被退回重做的节点在角落标出轮次（`第 2 轮`）：分层布局画不了回边，轮次角标就是重做的呈现方式。
 - **工具栏** —— 横向/纵向布局切换、放大缩小（35%–180%）、重置、全屏、导出 PNG。
 - **节点详情** —— 点击节点打开侧栏，显示 id、状态、依赖、指令、输出或错误；在 run 详情里，点节点会同步高亮任务表中的对应行。
 
@@ -351,12 +387,12 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 | **任务级详情页（attempt / 事件 / 产物）** | ✅ | ❌ 每个 run 只有一张 DAG + 一张表 |
 | 重试 / Attempt | ✅ Watchdog | ✅ 可选的 `retry`（任务级或 `defaults` 共享）；每次尝试都是全新子会话；受宿主上限约束 |
 | 失败分类信封 | ✅ 六类 taxonomy | ⚠️ 只声明宿主能观测的四类：`HARD`、`SILENT`、`CASCADE`、`LOOP`（`PARTIAL` / `CONTRADICTION` / `CONTEXT` 这里没有可观测依据） |
-| 恢复策略（PRIMARY/NARROWED/DEGRADED/HUMAN） | ✅ | ❌ |
+| 恢复策略（PRIMARY/NARROWED/DEGRADED/HUMAN） | ✅ | ⚠️ 只实现了 `HUMAN` 这一支：`human: true` 的节点会停住运行，等人通过或把工作退回；没有自动降级/换路 |
 | 预算与熔断 | ✅ tokens/cost/tool calls/wall clock | ❌ 只有单任务超时 |
 | 检查点 / 断点续跑 | ✅ 版本化 checkpoint | ⚠️ `pipeline_run` 的 `resume` 以“新 run 继承已完成任务”的方式续跑终态 run；进程重启本身仍只是 `interrupted`，要有人显式恢复 |
-| 暂停 / 恢复 | ✅ control API | ❌ 只有 abort |
-| Evaluator / 评审循环 | ✅ | ❌ |
-| 完成契约 / 产物校验 | ✅ required_artifacts/gates | ❌ `output` 仅是提示，不校验 |
+| 暂停 / 恢复 | ✅ control API | ⚠️ 模板声明的人工门可以无限期停住运行（不占槽、不算超时、能跨重启）；没有临时暂停，其余情况只有 abort |
+| Evaluator / 评审循环 | ✅ | ⚠️ 人工门 + 退回就是一个评审循环，评审者是人；没有任何自动打分 |
+| 完成契约 / 产物校验 | ✅ required_artifacts/gates | ⚠️ `output` 仅是提示，不校验；人工门本身也不校验，它只要求人做决定 |
 | 幂等 / 补偿任务 | ✅ side-effects ledger | ❌ |
 | ChangeSet / 增量失效 | ✅ | ❌ |
 | 动态任务提案 | ✅ proposal protocol | ❌ |

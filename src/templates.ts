@@ -31,6 +31,8 @@ export const taskDefinitionSchema = z.object({
   agentPreset: z.string().trim().min(1).max(80).optional(),
   output: z.string().trim().min(1).max(400).optional(),
   retry: retryPolicySchema.optional(),
+  /** Opens a human gate: the run stops here until a person approves or sends work back. */
+  human: z.boolean().optional(),
 }).strict()
 
 /**
@@ -82,12 +84,12 @@ export type TemplateVersion = z.infer<typeof templateVersionSchema>
 /** The template catalog domain. */
 export const templatesDomain = defineDomain({
   name: 'dsh_pipeline_templates',
-  // 4: tasks and defaults may carry a `retry` policy.
-  version: 4,
+  // 5: a task may declare `human`, opening a gate in front of its dependents.
+  version: 5,
   // v1 rows lack `defaults` and the new task fields; v1/v2 lack the lifecycle
-  // fields, v3 the retry policy. All of them are optional, so older rows stay
-  // readable unchanged.
-  compatibleVersions: [1, 2, 3],
+  // fields, v3 the retry policy, v4 the human gate. All of them are optional, so
+  // older rows stay readable unchanged.
+  compatibleVersions: [1, 2, 3, 4],
   tables: { templates: domainTable<string, TemplateRecord>(templateRecordSchema) },
 })
 

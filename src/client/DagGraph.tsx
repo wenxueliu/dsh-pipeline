@@ -24,6 +24,7 @@ import {
 import { layoutDag } from '../dag.ts'
 import type { DagDirection, DagLayout } from '../dag.ts'
 import type { Translate } from './contract.ts'
+import { fill } from './locales.ts'
 import type { TaskStatus } from './wire.ts'
 
 /** One node the graph draws: identity, state, and its upstream edges. */
@@ -39,6 +40,8 @@ export interface DagGraphTask {
   detail?: string | undefined
   /** Human-readable instruction headline, shown in the side panel under the id. */
   instruction?: string | undefined
+  /** Rework round this node is on; above 1 it is drawn as a badge. */
+  round?: number | undefined
 }
 
 /** Props of the graph. */
@@ -61,10 +64,26 @@ const PADDING = 24
 const MIN_ZOOM = 0.35
 const MAX_ZOOM = 1.8
 
+/**
+ * Where each node's rework round comes from.
+ *
+ * The badge is a property of the drawn node, not of the graph's shape: sending
+ * work back does not add an edge, because an edge back would make the layout's
+ * acyclic assumption false and the graph unreadable.
+ * @param task - the node being drawn.
+ * @returns the round, when it is above the first.
+ */
+function roundOf(task: DagGraphTask): number | undefined {
+  return (task.round ?? 1) > 1 ? task.round : undefined
+}
+
 /** Icon glyph per state, so status never depends on colour alone. */
 const STATUS_GLYPH: Record<TaskStatus, string> = {
   pending: '○',
   in_progress: '◐',
+  // A gate is a pause a person owns, not a stall: the glyph reads as "held"
+  // beside the running glyph and the finished dot, and never depends on colour.
+  awaiting_human: '⏸',
   done: '●',
   failed: '✕',
   skipped: '⤼',
@@ -175,7 +194,7 @@ export function DagGraph({ tasks, t, onSelect, selected, exportName, note }: Dag
     <div className="dsh-pipeline-dag" ref={rootRef} data-expanded={expanded ? 'true' : 'false'}>
       <div className="dsh-pipeline-dagBar">
         <div className="dsh-pipeline-dagLegend">
-          {(['pending', 'in_progress', 'done', 'failed', 'skipped'] as const).map(status => (
+          {(['pending', 'in_progress', 'awaiting_human', 'done', 'failed', 'skipped'] as const).map(status => (
             <span key={status} className="dsh-pipeline-dagLegendItem" data-status={status}>
               <span aria-hidden>{STATUS_GLYPH[status]}</span>
               {t(`task.status.${status}`)}
@@ -290,6 +309,15 @@ export function DagGraph({ tasks, t, onSelect, selected, exportName, note }: Dag
                     <text x={12} y={60} className="dsh-pipeline-dagSubtitle">
                       {clip(subtitleOf(task, t), 30)}
                     </text>
+                    {/* A rework round is drawn on the node itself: the graph keeps
+                        its acyclic layout, so an earlier round cannot be an edge. */}
+                    {roundOf(task) === undefined
+                      ? null
+                      : (
+                        <text x={NODE_WIDTH - 8} y={22} textAnchor="end" className="dsh-pipeline-dagRound">
+                          {fill(t('task.round'), { n: roundOf(task) ?? 1 })}
+                        </text>
+                      )}
                   </g>
                 )
               })}

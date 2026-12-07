@@ -15,8 +15,25 @@ import { fill } from './locales.ts'
 import type { RunView, TaskStatus, TaskView } from './wire.ts'
 import { readPipelineView } from './wire.ts'
 import { elapsed } from './ui.tsx'
+import type { RunDisplayStatus } from './ui.tsx'
 
 const UNKNOWN_DURATION = '–'
+
+/**
+ * The state one run is in, as the panel should say it.
+ *
+ * The projection can only report recorded states, so a run holding at a gate
+ * still reads `running` there; the gates it carries are what make "waiting for
+ * you" the honest label.
+ * @param run - the projected run.
+ * @returns the status to draw.
+ */
+function displayStatus(run: RunView): RunDisplayStatus {
+  if (run.status !== 'running') return run.status
+  const waiting = (run.gates ?? []).length > 0
+  const working = run.tasks.some(task => task.status === 'in_progress')
+  return waiting && !working ? 'awaiting_human' : run.status
+}
 
 /**
  * The panel body.
@@ -46,7 +63,8 @@ export function PipelinePanel({ useProjection, t, sessionId, openAside }: Pipeli
       <ul className="dsh-pipeline-runs">
         {runs.map((run, index) => {
           const expanded = toggled[run.runId] ?? index === 0
-          const done = run.tasks.filter(task => task.status === 'done').length
+          const done = run.tasks.filter(task => task.status === 'done' || task.status === 'awaiting_human').length
+          const status = displayStatus(run)
           return (
             <li key={run.runId} className="dsh-pipeline-run">
               <button
@@ -55,7 +73,7 @@ export function PipelinePanel({ useProjection, t, sessionId, openAside }: Pipeli
                 aria-expanded={expanded}
                 title={fill(t('run.label'), {
                   template: `${run.templateId} v${run.templateVersion}`,
-                  status: t(`run.status.${run.status}`),
+                  status: t(`run.status.${status}`),
                 })}
                 onClick={() => {
                   setToggled(previous => ({ ...previous, [run.runId]: !expanded }))
@@ -73,7 +91,7 @@ export function PipelinePanel({ useProjection, t, sessionId, openAside }: Pipeli
                     )}
                 </span>
                 <span className="dsh-pipeline-runMeta">
-                  <span className="dsh-pipeline-status" data-status={run.status}>{t(`run.status.${run.status}`)}</span>
+                  <span className="dsh-pipeline-status" data-status={status}>{t(`run.status.${status}`)}</span>
                   <span>{fill(t('run.progress'), { done, total: run.tasks.length })}</span>
                   <span className="dsh-pipeline-duration">
                     {elapsed(t, run.startedAt, run.endedAt, run.status === 'running', now)}
@@ -90,6 +108,14 @@ export function PipelinePanel({ useProjection, t, sessionId, openAside }: Pipeli
                       selected={selected[run.runId]}
                       onSelect={id => { setSelected(previous => ({ ...previous, [run.runId]: id })) }}
                     />
+                    {(run.gates ?? []).map(gate => (
+                      <p key={gate.taskId} className="dsh-pipeline-gate">
+                        <span>⏸ {t('task.gateOpen')}</span>
+                        <span className="dsh-pipeline-gateTargets">
+                          {t('task.gateTargets')}: {gate.targets.join(' · ')}
+                        </span>
+                      </p>
+                    ))}
                     <ul className="dsh-pipeline-tasks">
                       {run.tasks.map(task => (
                         <TaskRow
@@ -137,6 +163,7 @@ export function panelGraph(run: RunView, t: Translate): DagGraphTask[] {
       ...subtitle === undefined ? {} : { subtitle },
       detail: task.error ?? task.output,
       instruction: task.title,
+      ...task.round === undefined ? {} : { round: task.round },
     }
   })
 }
@@ -158,8 +185,14 @@ function TaskRow({ task, t, now, onOpenAside }: {
         {glyphOf(task.status)}
       </span>
       <span className="dsh-pipeline-taskTitle" title={label}>{label}</span>
+      {(task.round ?? 1) > 1
+        ? <span className="dsh-pipeline-tag">{fill(t('task.round'), { n: task.round ?? 1 })}</span>
+        : null}
       {(task.attempts ?? 1) > 1
         ? <span className="dsh-pipeline-tag">{fill(t('task.attemptCountInferred'), { n: task.attempts ?? 1 })}</span>
+        : null}
+      {task.human === true
+        ? <span className="dsh-pipeline-tag" title={t('task.gateOpen')}>{t('task.gate')}</span>
         : null}
       {task.restored === true
         ? <span className="dsh-pipeline-tag" title={t('task.restoredHint')}>{t('task.restored')}</span>
@@ -203,6 +236,7 @@ function glyphOf(status: TaskStatus): string {
   switch (status) {
     case 'pending': return '○'
     case 'in_progress': return '◐'
+    case 'awaiting_human': return '⏸'
     case 'done': return '●'
     case 'failed': return '✕'
     case 'skipped': return '⤼'

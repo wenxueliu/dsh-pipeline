@@ -135,3 +135,21 @@ describe('retry policy in a diff', () => {
     expect(diff.changed[0]?.changes[0]).toMatchObject({ field: 'retry', after: '×2 wait 2000ms' })
   })
 })
+
+describe('the human gate in a version diff', () => {
+  const version = (gated: boolean) => ({
+    version: 1,
+    tasks: [{ id: 'design', do: 'write the design', dependsOn: [] as string[], ...gated ? { human: true } : {} }],
+  })
+
+  it('reports a gate being added or removed as a real change', () => {
+    const added = diffVersions(version(false), { ...version(true), version: 2 })
+    expect(added.changed[0]?.changes).toEqual([{ field: 'human', before: 'no', after: 'yes' }])
+    const removed = diffVersions({ ...version(true), version: 1 }, { ...version(false), version: 2 })
+    expect(removed.changed[0]?.changes).toEqual([{ field: 'human', before: 'yes', after: 'no' }])
+  })
+
+  it('says nothing when neither version declares a gate', () => {
+    expect(diffVersions(version(false), { ...version(false), version: 2 }).changed).toEqual([])
+  })
+})

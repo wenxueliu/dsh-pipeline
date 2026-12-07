@@ -597,6 +597,7 @@ export function runGraph(run: IndexedRunView, t: Translate): DagGraphTask[] {
       ...subtitle === undefined ? {} : { subtitle },
       detail: task.error ?? task.output,
       instruction: task.title,
+      ...task.round === undefined ? {} : { round: task.round },
     }
   })
 }

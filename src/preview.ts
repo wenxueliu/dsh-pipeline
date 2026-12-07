@@ -82,8 +82,8 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
     lines.push(escapeInline(draft.description))
   }
   lines.push('')
-  lines.push('| # | Task | Depends on | Runs on | Expected output |')
-  lines.push('|---|---|---|---|---|')
+  lines.push('| # | Task | Depends on | Runs on | Expected output | Gate |')
+  lines.push('|---|---|---|---|---|---|')
   draft.tasks.forEach((task, index) => {
     const runsOn = [task.agent, task.model].filter((value): value is string => value !== undefined).join(' / ')
     const row = [
@@ -92,6 +92,7 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
       task.depends_on === undefined || task.depends_on.length === 0 ? '—' : task.depends_on.map(id => `\`${id}\``).join(', '),
       runsOn === '' ? 'template default' : runsOn,
       task.output === undefined || task.output === '' ? '—' : escapeCell(task.output),
+      task.human === true ? 'waits for you' : '—',
     ]
     lines.push(`| ${row.join(' | ')} |`)
   })
@@ -99,6 +100,11 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
   if (edges.length > 0) {
     lines.push('')
     lines.push(`**Execution order.** ${edges}`)
+  }
+  const gated = draft.tasks.filter(task => task.human === true).map(task => `\`${task.id}\``)
+  if (gated.length > 0) {
+    lines.push('')
+    lines.push(`**Human gates.** ${gated.join(', ')}. A gated task still runs; its dependents wait until you approve it, or send the work back to an earlier task with your reason. Sending work back reruns that task and everything downstream of it.`)
   }
   // A retry policy spends money the user is approving, so it belongs on the card
   // rather than only in the JSON behind the Config tab.
@@ -212,4 +218,23 @@ export function outputWarning(tasks: readonly TaskDefinition[]): string | undefi
   const missing = tasks.filter(task => task.output === undefined || task.output.trim() === '').map(task => task.id)
   if (missing.length === 0 || missing.length === tasks.length) return undefined
   return `no expected output for ${missing.map(id => `\`${id}\``).join(', ')}; a downstream task that reads their output has no hint about its shape.`
+}
+
+/**
+ * Note gated tasks that release nothing.
+ *
+ * A gate in front of no dependent is legal — a person may still review it and
+ * send the work back — but it is more often a task list assembled in the wrong
+ * order than an intent, so it is worth one line before approval.
+ * @param tasks - the draft's tasks.
+ * @returns one warning naming those gates, or undefined when every gate has a dependent.
+ */
+export function gateWarning(tasks: readonly TaskDefinition[]): string | undefined {
+  const gated = tasks.filter(task => task.human === true)
+  if (gated.length === 0) return undefined
+  const dangling = gated
+    .filter(gate => !tasks.some(task => (task.depends_on ?? []).includes(gate.id)))
+    .map(gate => `\`${gate.id}\``)
+  if (dangling.length === 0) return undefined
+  return `${dangling.join(', ')} ${dangling.length === 1 ? 'opens a human gate but nothing' : 'open human gates but nothing'} depends on ${dangling.length === 1 ? 'it' : 'them'}, so approving changes nothing downstream — only sending work back does.`
 }

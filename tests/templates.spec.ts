@@ -96,9 +96,10 @@ describe('template schema generations', () => {
     expect(parsed.versions[0]?.tasks[0]?.model).toBeUndefined()
   })
 
-  it('declares v4 while still accepting v1 through v3 rows', () => {
-    expect(templatesDomain.version).toBe(4)
-    expect(templatesDomain.compatibleVersions).toEqual([1, 2, 3])
+  it('declares v5 while still accepting v1 through v4 rows', () => {
+    // v5 adds the optional `human` gate flag; every earlier row still reads.
+    expect(templatesDomain.version).toBe(5)
+    expect(templatesDomain.compatibleVersions).toEqual([1, 2, 3, 4])
   })
 
   it('reads a row without lifecycle fields as a live template', () => {

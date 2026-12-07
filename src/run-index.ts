@@ -17,7 +17,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 /** Run states as the index records them; `interrupted` is computed at read time. */
 export const INDEXED_RUN_STATUSES = ['running', 'succeeded', 'failed', 'aborted'] as const
 /** Task states as the index records them. */
-export const INDEXED_TASK_STATUSES = ['pending', 'in_progress', 'done', 'failed', 'skipped'] as const
+export const INDEXED_TASK_STATUSES = ['pending', 'in_progress', 'awaiting_human', 'done', 'failed', 'skipped'] as const
 
 /** Output and error text kept per task in the catalog; the full text stays in the Session log. */
 export const INDEXED_TEXT_LIMIT = 8_000
@@ -82,6 +82,10 @@ export const indexedTaskSchema = z.object({
   failure: indexedFailureSchema.optional(),
   /** Set when a resumed run adopted this task's output instead of executing it. */
   restored: z.boolean().optional(),
+  /** Rework round this task is on; absent in rows written before v8 and reads as round 1. */
+  round: z.number().int().positive().optional(),
+  /** Whether the template declared a human gate on this task; absent in rows written before v8. */
+  human: z.boolean().optional(),
 }).strict()
 
 /** One run as the catalog carries it. */
@@ -122,11 +126,12 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 7,
+  version: 8,
   // v1 rows lack the graph fields, v2 the resolved config, v3 per-task timing,
-  // v4 the container session, v5 the attempt and failure records, and v6 the
-  // resolved retry policy; the schema declares all of them optional.
-  compatibleVersions: [1, 2, 3, 4, 5, 6],
+  // v4 the container session, v5 the attempt and failure records, v6 the
+  // resolved retry policy, and v7 the human gate fields; the schema declares all
+  // of them optional.
+  compatibleVersions: [1, 2, 3, 4, 5, 6, 7],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
@@ -150,6 +155,10 @@ export interface IndexTaskChange {
   readonly failure?: RunIndexRecord['tasks'][number]['failure'] | undefined
   /** Set when a resumed run adopted the output instead of running the task. */
   readonly restored?: boolean | undefined
+  /** The rework round this change belongs to; absent reads as round 1. */
+  readonly round?: number | undefined
+  /** Whether the task opens a human gate, published with its first transition. */
+  readonly human?: boolean | undefined
   /** When the transition happened, used to derive a task's start and end. */
   readonly at: number
 }
@@ -179,30 +188,39 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
     ...record,
     tasks: record.tasks.map(task => {
       if (task.id !== change.taskId) return task
+      // Back to `pending` in a later round is a rework reset, not the initial
+      // row: what an earlier round produced stops counting, so it is cleared
+      // rather than kept next to the round that no longer owns it.
+      const reset = change.status === 'pending' && (change.round ?? 1) > (task.round ?? 1)
       // Time is derived from the transitions rather than reported by the
       // scheduler, so a task's span is whatever its own records say.
-      const startedAt = task.startedAt ?? (change.status === 'in_progress' ? change.at : undefined)
+      const startedAt = reset ? undefined : task.startedAt ?? (change.status === 'in_progress' ? change.at : undefined)
       const settled = change.status === 'done' || change.status === 'failed' || change.status === 'skipped'
       // A new attempt reopens a task that a failed attempt had settled: its end
       // time and its error belong to the attempt that failed, and keeping them
       // would draw a running task as if it had already finished.
       const reopened = change.status === 'in_progress' && (change.attempt ?? 0) > 1
-      const endedAt = settled ? change.at : reopened ? undefined : task.endedAt
-      const attempts = change.attempt ?? task.attempts
-      const sessions = change.childSessionId === undefined
-        ? task.attemptSessions
-        : [...(task.attemptSessions ?? []), change.childSessionId]
+      const endedAt = reset ? undefined : settled ? change.at : reopened ? undefined : task.endedAt
+      const attempts = reset ? undefined : change.attempt ?? task.attempts
+      const sessions = reset
+        ? undefined
+        : change.childSessionId === undefined
+          ? task.attemptSessions
+          : [...(task.attemptSessions ?? []), change.childSessionId]
+      const childSessionId = reset ? undefined : change.childSessionId ?? task.childSessionId
       const next: IndexedTask = {
         ...task,
         status: change.status,
         ...output === undefined ? {} : { output },
         ...change.error === undefined || reopened ? {} : { error: change.error },
-        ...change.childSessionId === undefined ? {} : { childSessionId: change.childSessionId },
+        ...childSessionId === undefined ? {} : { childSessionId },
         ...startedAt === undefined ? {} : { startedAt },
         ...attempts === undefined ? {} : { attempts },
         ...sessions === undefined || sessions.length === 0 ? {} : { attemptSessions: sessions },
         ...change.failure === undefined ? {} : { failure: change.failure },
         ...change.restored === undefined ? {} : { restored: change.restored },
+        ...change.round === undefined ? {} : { round: change.round },
+        ...change.human === undefined ? {} : { human: change.human },
       }
       // `exactOptionalPropertyTypes` forbids writing `endedAt: undefined`, so a
       // cleared end is removed rather than blanked.
@@ -212,6 +230,9 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
       } else {
         next.endedAt = endedAt
       }
+      // A reset round has no output yet: keeping the previous round's text would
+      // show work that no longer counts as this task's result.
+      if (reset && change.output === undefined) delete next.output
       return next
     }),
   }
@@ -231,6 +252,10 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
  */
 export function repairLoadedRun(record: RunIndexRecord, now: number): RunIndexRecord {
   if (record.status !== 'running') return record
+  // A gate is the one way a run stops without anything being wrong: no scheduler
+  // is executing, but a person can still settle it. Closing it here would report
+  // "the process stopped" about a run that is only waiting to be read.
+  if (record.tasks.some(task => task.status === 'awaiting_human')) return record
   const reason = 'process stopped before the run finished'
   return {
     ...record,

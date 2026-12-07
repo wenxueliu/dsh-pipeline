@@ -82,6 +82,7 @@ function taskOf(task: {
   max_tokens?: number | undefined
   agent_preset?: string | undefined
   output?: string | undefined
+  human?: boolean | undefined
   retry?: {
     max_attempts?: number | undefined
     backoff_ms?: number | undefined
@@ -99,6 +100,7 @@ function taskOf(task: {
     ...task.max_tokens === undefined ? {} : { maxTokens: task.max_tokens },
     ...task.agent_preset === undefined ? {} : { agentPreset: task.agent_preset },
     ...task.output === undefined ? {} : { output: task.output },
+    ...task.human === true ? { human: true } : {},
     ...retry === undefined ? {} : { retry },
   }
 }
@@ -153,6 +155,7 @@ const TASK_ITEM_SCHEMA = {
     agent_preset: { type: 'string', description: 'Agent preset id giving this task\'s child its own composition; the provider must support it.' },
     output: { type: 'string', description: 'Expected artifact, passed to the child as guidance. Also what a SILENT failure is judged against.' },
     retry: RETRY_SCHEMA,
+    human: { type: 'boolean', description: 'Open a human gate after this task: the task still runs, but its dependents wait until a person approves the output or sends the work back to an earlier task with a reason. Use it where a person must review before the next step spends money (a design review, a plan approval, a draft sign-off).' },
   },
 } as const
 
@@ -306,12 +309,16 @@ export function apply(ctx: Context): void {
       'Example: pipeline_run { "action": "start", "template_id": "tech-article", "params": { "topic": "cooling" } }, then pipeline_run { "action": "get", "run_id": "<run id>" } until it settles.',
       'A task that failed may already have been retried: read each task\'s `attempts` and its `failure.kind`. "LOOP" means its retry budget is spent; "HARD" with a runtime message means this host cannot run it and another attempt will not help.',
       'When a run stopped with unfinished tasks (failed, aborted, or interrupted), use action "resume": it starts a NEW run that keeps every finished task\'s output and re-executes only the rest. The old run is left as it was, and the new one names it in `resumedFrom`. A resume needs the same template version and the same `params`; a succeeded run is not resumable — start it again instead. Nothing resumes automatically after a restart, so deciding to spend the money again is yours.',
+      'HUMAN GATES. A template may mark a task `human: true`. That task still runs; when it finishes the run stops at a gate and status becomes "awaiting_human" — not failed, not finished. Its dependents have not started. The gate is normally settled by a card in the conversation; if no card appeared, the user is deciding here, so relay their decision with action "approve" (task_id + nothing else) or action "rework" (task_id + target + feedback). A rework resets `target` and every task downstream of it into a new round, and the rerun receives the user\'s reason; it does not spend a retry. Reads `gates[].targets` for the tasks that can be sent back to, and `tasks[].round` for how many rounds a task has run. NEVER approve or rework on your own judgement: ask the user, then pass on their answer.',
       'A run belongs to this session; other sessions cannot see it. "interrupted" means the process restarted before it finished: resume it, or abort it and start a new run.',
       'delete removes a run from the host catalog and archives its container and task Sessions, so they leave the session list while their records stay readable. Use it when the user asks to clear a run; it is not reversible from here, but the records are not destroyed.',
     ].join(' '),
     parameters: {
-      action: { type: 'string', required: true, enum: ['start', 'get', 'list', 'resume', 'abort', 'delete'], description: 'Operation to perform.' },
-      run_id: { type: 'string', description: 'Run id: required for get, resume, abort, and delete.' },
+      action: { type: 'string', required: true, enum: ['start', 'get', 'list', 'resume', 'abort', 'delete', 'approve', 'rework'], description: 'Operation to perform.' },
+      run_id: { type: 'string', description: 'Run id: required for get, resume, abort, delete, approve, and rework.' },
+      task_id: { type: 'string', description: 'For approve and rework: the gated task to settle. Omit only when the run holds exactly one gate; read `gates` in the run.' },
+      target: { type: 'string', description: 'For rework: the task to send the work back to, from the gate\'s `targets`. It and every task downstream of it rerun.' },
+      feedback: { type: 'string', description: 'For rework: the user\'s reason, in their words. Required — a reset with no reason wastes the rerun it triggers.' },
       template_id: { type: 'string', description: 'Template to run, required for start.' },
       template_version: { type: 'integer', description: 'Template version to run; defaults to the current version.' },
       params: { type: 'json', description: 'Run parameters passed to every task as input.params. On a resume it must match the run being continued.' },
@@ -342,6 +349,24 @@ export function apply(ctx: Context): void {
             runId: args.run_id,
             ...args.params === undefined ? {} : { params: args.params },
             ...args.agent === undefined ? {} : { agent: args.agent },
+          }),
+        })
+      }
+      if (args.action === 'approve') {
+        return asJson({
+          run: await ctx.pipelines.approveGate(caller, {
+            runId: args.run_id,
+            ...args.task_id === undefined ? {} : { taskId: args.task_id },
+          }),
+        })
+      }
+      if (args.action === 'rework') {
+        return asJson({
+          run: await ctx.pipelines.reworkTask(caller, {
+            runId: args.run_id,
+            ...args.task_id === undefined ? {} : { taskId: args.task_id },
+            ...args.target === undefined ? {} : { target: args.target },
+            ...args.feedback === undefined ? {} : { feedback: args.feedback },
           }),
         })
       }

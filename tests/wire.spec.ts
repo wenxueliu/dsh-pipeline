@@ -141,6 +141,46 @@ describe('readPipelineView', () => {
     expect(view?.runs[0]?.tasks[0]?.dependsOn).toEqual(['b'])
   })
 
+  it('keeps the gate a run is holding, and the round each task is on', () => {
+    const view = readPipelineView({
+      runs: [{
+        runId: 'run-1',
+        templateId: 'tpl-1',
+        templateVersion: 1,
+        status: 'running',
+        startedAt: 1,
+        gates: [{ taskId: 'sign-off', title: 'Sign off', round: 2, targets: ['sign-off', 'design'] }],
+        tasks: [
+          { id: 'design', status: 'done', depends_on: [], round: 2 },
+          { id: 'sign-off', status: 'awaiting_human', depends_on: ['design'], human: true, round: 2 },
+        ],
+      }],
+    })
+    expect(view?.runs[0]?.gates).toEqual([{
+      taskId: 'sign-off',
+      title: 'Sign off',
+      round: 2,
+      targets: ['sign-off', 'design'],
+    }])
+    expect(view?.runs[0]?.tasks[1]).toMatchObject({ status: 'awaiting_human', human: true, round: 2 })
+  })
+
+  it('drops a malformed gate instead of drawing a broken one', () => {
+    const view = readPipelineView({
+      runs: [{
+        runId: 'run-1',
+        templateId: 'tpl-1',
+        templateVersion: 1,
+        status: 'running',
+        startedAt: 1,
+        gates: [{ taskId: 'a' }, { round: 2 }],
+        tasks: [],
+      }],
+    })
+    // A gate with no round cannot be presented as one a person can settle.
+    expect(view?.runs[0]?.gates).toBeUndefined()
+  })
+
   it('rejects a value that is not the projection', () => {
     expect(readPipelineView(undefined)).toBeUndefined()
     expect(readPipelineView({ runs: 'nope' })).toBeUndefined()

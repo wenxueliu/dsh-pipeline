@@ -6,7 +6,7 @@
 - **The Session surfaces** are the right-sidebar *Pipelines* tab and the `done/total` entry in the Session header. They show the runs that belong to that Session, each as a DAG plus one row per task.
 - **The Proposed pipeline tab** is the one surface that appears only while a decision is pending: it draws the draft whose review card is currently open, so a dependency graph can be judged as a graph instead of as a table.
 
-The graph is the shared element. It is laid out in levels — roots first, every edge pointing to a later level — so fan-out and fan-in both read without crossings inside a level. State never relies on colour alone: each node carries a glyph (`○` pending, `◐` running, `●` done, `✕` failed, `⤼` skipped) and a localized label, and an edge into a running task animates. The toolbar flips the layout between horizontal and vertical, zooms, goes fullscreen, and exports the graph as a PNG.
+The graph is the shared element. It is laid out in levels — roots first, every edge pointing to a later level — so fan-out and fan-in both read without crossings inside a level. State never relies on colour alone: each node carries a glyph (`○` pending, `◐` running, `⏸` waiting for you, `●` done, `✕` failed, `⤼` skipped) and a localized label, and an edge into a running task animates. A node that has been sent back carries its round (`Round 2`) in the corner: the badge is how a rework shows without a back-edge, which a layered layout cannot draw. The toolbar flips the layout between horizontal and vertical, zooms, goes fullscreen, and exports the graph as a PNG.
 
 ![State is never colour alone: each of the five states carries a glyph and a localized label](diagrams/states.en.svg)
 
@@ -88,6 +88,27 @@ The adoption is only sound when the inputs are identical, so a resume refuses a 
 
 Nothing resumes automatically. A restart still closes a `running` row as `aborted` with its unfinished tasks `skipped`; whether to spend the money again is a decision for a person or the agent, not a side effect of starting the host.
 
+
+## Human gates and sending work back
+
+A task may declare `human: true`. It still runs in its own child Session — the gate is not a pause inside a task, it is a hold in front of its dependents. When it finishes, the run stops there: the task reads **Awaiting you**, its output is already recorded, and every task after it stays **Pending**. Nothing is executing, so the gate holds no concurrency slot, no model call, and no attempt, and the wait costs nothing however long it lasts.
+
+That node is normally settled by a card in the conversation, not by the model. The card shows the gated task's output and offers two ways forward:
+
+- **Approve and continue** — the dependents start and the run carries on.
+- **Send back to *task*** — one option per task the gated node was built from. Pick one, then answer the second question with what should change.
+
+Sending work back resets that task **and every task downstream of it** into a new **round**: outputs cleared, attempt counters zeroed, status back to `Pending`. That is deliberate — everything downstream was derived from the output being replaced, so keeping any of it would let stale work pass a later gate. The rerun's prompt carries an `input.rework` object with the reason, the round, the task it came from, and that task's output as it looked at the moment of the decision.
+
+A round is not an attempt. A retry spends a node's attempt budget; a rework does not touch it.
+
+A run holding at a gate reports **Awaiting you** in the panel, the Pipelines page, and the Session header, and the gate is listed with the tasks it can be sent back to. Approving or sending back updates the same run — this is not a resume, which starts a new one.
+
+If no card could be shown — a profile without the user-questions service, a caller that is not a live root Agent, a panel dismissed before answering — the gate stays **open**. The agent can then pass on your answer with `pipeline_run`'s `approve` or `rework` actions, but nothing is ever released by default. A gate nobody answers keeps the run waiting, which is what a gate is for.
+
+A run parked at a gate survives a restart. The startup repair leaves it alone instead of closing it as `aborted`, and the next decision rebuilds the scheduler from the run's own recorded state under the same run id: finished tasks keep their outputs, the gate still holds, nothing is re-executed. A gated run cannot be resumed, though — resume is for runs that stopped, and a run waiting for you has not.
+
+Each decision is recorded as its own `plugin:dsh-pipeline/gate` row — opened, approved, or returned with the target, the reason, and the tasks it reset — so the history of who sent what back survives every redraw of the graph. The preview warns about a gate with nothing downstream: it is legal, a person may still review it and send work back, but approving it changes nothing.
 
 ## What a run records about itself
 

@@ -11,7 +11,7 @@ import type { FailureEnvelope } from './failure.ts'
 import type { RunStatus, TaskStatus } from './types.ts'
 
 /** Task states in lifecycle order. */
-export const TASK_STATUSES = ['pending', 'in_progress', 'done', 'failed', 'skipped'] as const
+export const TASK_STATUSES = ['pending', 'in_progress', 'awaiting_human', 'done', 'failed', 'skipped'] as const
 /** Terminal run states; `running` exists only between the run record and this record. */
 export const TERMINAL_RUN_STATUSES = ['succeeded', 'failed', 'aborted'] as const
 
@@ -97,6 +97,38 @@ export const taskRecordSchema = z.object({
   skippedBy: z.string().min(1).optional(),
   /** Set when a resumed run adopted this task's output instead of running it. */
   restored: z.boolean().optional(),
+  /** The rework round this transition belongs to; absent reads as round 1. */
+  round: z.number().int().positive().optional(),
+  /** Whether the task opens a human gate; written with the initial `pending` row. */
+  human: z.boolean().optional(),
+})
+
+/**
+ * One human-gate decision.
+ *
+ * Gates get their own record rather than another task status because a decision
+ * is an act of the person, not a state of the task: the same task keeps its
+ * `done`-equivalent output across rounds, while the record says a gate opened, a
+ * person approved it, or a person sent work back to a named task.
+ */
+export const gateRecordSchema = z.object({
+  version: z.literal(1),
+  runId: z.string().min(1),
+  /** The gated task the decision is about. */
+  taskId: z.string().min(1),
+  /** Which round of that task was under review, 1-based. */
+  round: z.number().int().positive(),
+  /** `opened` when the gate starts holding, `approved` or `returned` when a person settled it. */
+  state: z.enum(['opened', 'approved', 'returned']),
+  /** Where the work went back to; written only by `returned`. */
+  target: z.string().min(1).optional(),
+  /** What the person said was wrong; written only by `returned`. */
+  feedback: z.string().max(4000).optional(),
+  /**
+   * Every task the return reset, in graph order. Recorded so a reader can tell
+   * which outputs stopped counting at that moment without replaying the graph.
+   */
+  resetTasks: z.array(z.string().min(1)).optional(),
 })
 
 /** Run termination; the last record a run writes. */
@@ -116,6 +148,8 @@ export type RunRecord = z.infer<typeof runRecordSchema>
 export type TaskRecord = z.infer<typeof taskRecordSchema>
 /** Validated run-status record. */
 export type RunStatusRecord = z.infer<typeof runStatusRecordSchema>
+/** Validated gate-decision record. */
+export type GateRecord = z.infer<typeof gateRecordSchema>
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
@@ -148,6 +182,19 @@ declare module '@deepseek-ai/dsh-session/types' {
       failure?: FailureEnvelope | undefined
       skippedBy?: string | undefined
       restored?: boolean | undefined
+      round?: number | undefined
+      human?: boolean | undefined
+    }
+    /** One human-gate decision within a run. */
+    'plugin:dsh-pipeline/gate': {
+      version: 1
+      runId: string
+      taskId: string
+      round: number
+      state: 'opened' | 'approved' | 'returned'
+      target?: string
+      feedback?: string
+      resetTasks?: string[]
     }
     /** Terminal state of one run. */
     'plugin:dsh-pipeline/status': {

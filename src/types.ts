@@ -41,16 +41,63 @@ export type TaskDefinition = {
   output?: string | undefined
   /** Retry policy for this task; overrides the version's shared policy. */
   retry?: RetryPolicyView | undefined
+  /**
+   * Whether this task opens a human gate: its work still runs, but the run does
+   * not continue past it until a person approves, or sends the work back to an
+   * upstream task. Absent means the node releases its dependents by itself.
+   */
+  human?: boolean | undefined
 }
 
-/** Task lifecycle; skipped covers tasks whose dependencies failed or whose run was aborted. */
-export type TaskStatus = 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped'
+/**
+ * Task lifecycle; skipped covers tasks whose dependencies failed or whose run was aborted.
+ *
+ * `awaiting_human` is not a failure and not a wait inside a child Session: the
+ * task's work is finished and its output recorded, but the node has not released
+ * its dependents. Nothing is executing while it holds, so it costs no slot, no
+ * provider call, and no attempt.
+ */
+export type TaskStatus = 'pending' | 'in_progress' | 'awaiting_human' | 'done' | 'failed' | 'skipped'
 
 /** Terminal or in-flight run state as recorded in the session log. */
 export type RunStatus = 'running' | 'succeeded' | 'failed' | 'aborted'
 
-/** Run state as read back, including the view-only `interrupted` stop for a run no longer live in this process. */
-export type RunViewStatus = RunStatus | 'interrupted'
+/**
+ * Run state as read back. Two view-only stops join the recorded ones:
+ * `interrupted` for a run no longer live in this process, and `awaiting_human`
+ * for a run whose every unfinished task is a gate waiting on a person.
+ */
+export type RunViewStatus = RunStatus | 'interrupted' | 'awaiting_human'
+
+/**
+ * What a task that was sent back needs to redo its work.
+ *
+ * A rework is not a retry: the attempt budget is untouched, the round advances,
+ * and the task receives the person's reason plus the output of the task that was
+ * being reviewed when the decision was made.
+ */
+export type ReworkBrief = {
+  /** Which round of this task the brief belongs to; 2 for the first rework. */
+  round: number
+  /** The gated task the person was reviewing, which may be this one. */
+  sentBackFrom: string
+  /** What the person said was wrong. */
+  feedback: string
+  /** That task's output at the moment of the decision, as the person saw it. */
+  finding: string
+}
+
+/** One gate holding a run, as the run view reports it. */
+export type GateView = {
+  /** The gated task: finished, recorded, and not yet released. */
+  taskId: string
+  /** Display name of the gated task. */
+  title?: string | undefined
+  /** Which round of that task is under review. */
+  round: number
+  /** Where the work may be sent back to: the task itself and its ancestors, nearest first. */
+  targets: string[]
+}
 
 /** One immutable template version. */
 export type TemplateVersionView = {
@@ -112,6 +159,10 @@ export type TaskView = {
   failure?: FailureEnvelope | undefined
   /** Set when the run adopted this task's output instead of executing it. */
   restored?: boolean | undefined
+  /** The rework round this task is on; absent reads as round 1. */
+  round?: number | undefined
+  /** Whether this task opens a human gate. */
+  human?: boolean | undefined
 }
 
 /** One run as read back from the session log. */
@@ -126,6 +177,8 @@ export type RunView = {
   /** The earlier run this one continues, when it is a resume. */
   resumedFrom?: string | undefined
   tasks: TaskView[]
+  /** Every gate currently holding the run, in task order; empty when none is open. */
+  gates?: GateView[] | undefined
 }
 
 /** Input for {@link PipelineService.createTemplate}. With `templateId`, the call appends a version. */
@@ -156,4 +209,20 @@ export type ResumeRunRequest = {
   params?: JsonValue | undefined
   /** Run-level provider override, as for a fresh start. */
   agent?: string | undefined
+}
+
+/**
+ * Input for the two gate decisions.
+ *
+ * `taskId` names the gate when a run holds more than one; with a single open gate
+ * it may be omitted. Sending work back also names where to, and says why.
+ */
+export type GateDecisionRequest = {
+  runId: string
+  /** The gated task to settle; omit when exactly one gate is open. */
+  taskId?: string | undefined
+  /** Where the work goes back to: the gated task itself or one of its ancestors. */
+  target?: string | undefined
+  /** Why the work is being sent back; required by {@link PipelineService.reworkTask}. */
+  feedback?: string | undefined
 }

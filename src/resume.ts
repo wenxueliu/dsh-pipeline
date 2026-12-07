@@ -17,7 +17,12 @@ import type { TaskDefinition } from './types.ts'
 /** What one task of the predecessor holds. */
 export interface ResumedTaskInput {
   readonly id: string
-  readonly status: 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped'
+  /**
+   * The state it stopped in. `awaiting_human` counts as unfinished: the task's
+   * work exists, but a person never released it, so a resume re-dispatches it
+   * rather than adopting an output nobody approved.
+   */
+  readonly status: 'pending' | 'in_progress' | 'awaiting_human' | 'done' | 'failed' | 'skipped'
   /** The output it published, when it finished. */
   readonly output?: string | undefined
 }
@@ -79,8 +84,8 @@ export function planResume(
   if (source === undefined) {
     return { ok: false, reason: 'not-found', message: 'no run with that id is in this session' }
   }
-  if (source.tasks.some(task => task.status === 'in_progress')) {
-    return { ok: false, reason: 'still-running', message: `run ${source.runId} is still running; wait for it to settle, or abort it, before resuming` }
+  if (source.tasks.some(task => task.status === 'in_progress' || task.status === 'awaiting_human')) {
+    return { ok: false, reason: 'still-running', message: `run ${source.runId} has not settled yet; wait for it to finish, settle its human gate, or abort it before resuming` }
   }
   if (source.tasks.length > 0 && source.tasks.every(task => task.status === 'done')) {
     return { ok: false, reason: 'succeeded', message: `run ${source.runId} finished every task; start a new run instead of resuming it` }

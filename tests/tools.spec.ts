@@ -46,6 +46,8 @@ let archived: string[] = []
 /** Runs the run tool started, and runs it resumed. */
 const started: { templateId: string; params?: unknown }[] = []
 const resumed: { runId: string; params?: unknown }[] = []
+/** Gate decisions the run tool applied, in order. */
+const gates: { action: 'approve' | 'rework'; runId: string; taskId?: string; target?: string; feedback?: string }[] = []
 
 /**
  * Build a context whose tools register into a list and whose pipeline service
@@ -111,6 +113,20 @@ function harness(): { tools: Map<string, RegisteredTool>; staged: string[]; clea
       getRun: (_agent: unknown, runId: string) => ({ runId, status: 'failed', tasks: [] }),
       abortRun: async () => undefined,
       deleteRun: async () => ({ archived: 0 }),
+      approveGate: async (_agent: unknown, request: { runId: string; taskId?: string }) => {
+        gates.push({ action: 'approve', runId: request.runId, ...request.taskId === undefined ? {} : { taskId: request.taskId } })
+        return { runId: request.runId, status: 'running', tasks: [] }
+      },
+      reworkTask: async (_agent: unknown, request: { runId: string; taskId?: string; target?: string; feedback?: string }) => {
+        gates.push({
+          action: 'rework',
+          runId: request.runId,
+          ...request.taskId === undefined ? {} : { taskId: request.taskId },
+          ...request.target === undefined ? {} : { target: request.target },
+          ...request.feedback === undefined ? {} : { feedback: request.feedback },
+        })
+        return { runId: request.runId, status: 'running', tasks: [] }
+      },
     },
     get: (name: string) => name === 'userQuestions'
       ? {
@@ -389,6 +405,7 @@ describe('pipeline_run', () => {
   beforeEach(() => {
     started.length = 0
     resumed.length = 0
+    gates.length = 0
   })
 
   /**
@@ -401,10 +418,18 @@ describe('pipeline_run', () => {
     return tool
   }
 
-  it('offers resume alongside the lifecycle actions', () => {
+  it('offers resume and the gate decisions alongside the lifecycle actions', () => {
     const { tools } = harness()
     const actions = runTool(tools).parameters.properties?.action?.enum
-    expect(actions).toEqual(['start', 'get', 'list', 'resume', 'abort', 'delete'])
+    expect(actions).toEqual(['start', 'get', 'list', 'resume', 'abort', 'delete', 'approve', 'rework'])
+  })
+
+  it('tells the model to relay the user\'s gate decision rather than decide it', () => {
+    const { tools } = harness()
+    const description = runTool(tools).description
+    expect(description).toContain('HUMAN GATES')
+    expect(description).toContain('awaiting_human')
+    expect(description).toContain('NEVER approve or rework on your own judgement')
   })
 
   it('tells the model a resume starts a new run over the finished tasks', () => {
@@ -421,6 +446,57 @@ describe('pipeline_run', () => {
     expect(description).toContain('`attempts`')
     expect(description).toContain('`failure.kind`')
     expect(description).toContain('LOOP')
+  })
+
+  it('approves the named gate and passes nothing else', async () => {
+    const { tools } = harness()
+    await runTool(tools).execute({ action: 'approve', run_id: 'run-1', task_id: 'implementation-design' }, exec)
+    expect(gates).toEqual([{ action: 'approve', runId: 'run-1', taskId: 'implementation-design' }])
+  })
+
+  it('reports a rework with the target and the reason the user gave', async () => {
+    const { tools } = harness()
+    await runTool(tools).execute({
+      action: 'rework',
+      run_id: 'run-1',
+      task_id: 'implementation-design',
+      target: 'architecture',
+      feedback: 'the FD table is wrong',
+    }, exec)
+    expect(gates).toEqual([{
+      action: 'rework',
+      runId: 'run-1',
+      taskId: 'implementation-design',
+      target: 'architecture',
+      feedback: 'the FD table is wrong',
+    }])
+  })
+
+  it('leaves the gate choice to the service when no task_id is given', async () => {
+    const { tools } = harness()
+    await runTool(tools).execute({ action: 'approve', run_id: 'run-1' }, exec)
+    // The service refuses an ambiguous gate; the tool must not invent one.
+    expect(gates).toEqual([{ action: 'approve', runId: 'run-1' }])
+  })
+
+  it('carries a task authored with human: true into the created template', async () => {
+    const { tools } = harness()
+    drafts.set('gated', { violations: [], warnings: [], markdown: '# Gated', target: { version: 1 } })
+    answer = { id: 'pipeline-template-review', selected: ['Create'] }
+    await templateTool(tools).execute({
+      action: 'create',
+      name: 'gated',
+      tasks: [
+        { id: 'design', do: 'Write the design', output: 'design.md', human: true },
+        { id: 'build', do: 'Build it', depends_on: ['design'] },
+      ],
+    }, exec)
+    expect(creates).toHaveLength(1)
+    const authored = creates[0] as unknown as { tasks: { id: string; human?: boolean }[] }
+    expect(authored.tasks[0]?.human).toBe(true)
+    // Omitted stays omitted, so a template that never mentions a gate is
+    // byte-identical to one authored before the field existed.
+    expect(authored.tasks[1]?.human).toBeUndefined()
   })
 
   it('resumes with the parameters it was given', async () => {

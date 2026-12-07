@@ -173,9 +173,9 @@ describe('container session in the catalog', () => {
   })
 
   it('accepts every earlier row through the compatible window', () => {
-    // v7 adds the resolved retry policy; every earlier generation still reads.
-    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6])
-    expect(runsDomain.version).toBe(7)
+    // v8 adds the human gate fields; every earlier generation still reads.
+    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(runsDomain.version).toBe(8)
   })
 })
 
@@ -285,5 +285,47 @@ describe('startup repair and the failure vocabulary', () => {
     })
     // A task that already settled keeps whatever it had.
     expect(repaired.tasks[0]?.failure).toBeUndefined()
+  })
+})
+
+describe('a run waiting at a human gate', () => {
+  const gated = () => runIndexSchema.parse(run('run-gate', {
+    status: 'running',
+    tasks: [
+      { id: 'design', status: 'done', output: 'the design' },
+      { id: 'sign-off', status: 'awaiting_human', output: 'the plan', human: true, round: 1 },
+      { id: 'build', status: 'pending', depends_on: ['sign-off'] },
+    ],
+  }))
+
+  it('is left alone by the startup repair, because it is waiting rather than dead', () => {
+    const stored = gated()
+    // The one way a run can stop without anything being wrong: closing it here
+    // would report "the process stopped" about a person who simply has not read
+    // it yet, and would drop a still-answerable gate.
+    expect(repairLoadedRun(stored, 1_796_400_000_000)).toBe(stored)
+  })
+
+  it('records the gate and the round on the task row', () => {
+    const stored = gated()
+    expect(stored.tasks[1]).toMatchObject({ status: 'awaiting_human', human: true, round: 1 })
+    expect(stored.tasks[0]?.human).toBeUndefined()
+  })
+
+  it('clears the earlier round when a return resets the task', () => {
+    const stored = gated()
+    const reset = foldTaskChange(stored, {
+      taskId: 'design',
+      status: 'pending',
+      round: 2,
+      at: 1_796_400_000_500,
+    })
+    const design = reset.tasks[0]
+    expect(design).toMatchObject({ status: 'pending', round: 2 })
+    // The output of the round that no longer counts stops being displayed as this
+    // task's output, and its span is not the span of the new round.
+    expect(design?.output).toBeUndefined()
+    expect(design?.startedAt).toBeUndefined()
+    expect(design?.endedAt).toBeUndefined()
   })
 })

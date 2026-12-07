@@ -47,8 +47,8 @@ describe('pipeline projection fold', () => {
 })
 
 describe('pipeline projection definition', () => {
-  it('bumps the cached state version for attempts, failure, and resume', () => {
-    expect(createProjection().stateVersion).toBe(5)
+  it('bumps the cached state version for attempts, failure, resume, and gates', () => {
+    expect(createProjection().stateVersion).toBe(6)
   })
 })
 
@@ -166,5 +166,66 @@ describe('the resolved retry policy a run records', () => {
       templateVersion: 1,
       retry: { fetch: { maxAttempts: 0, backoffMs: 1, maxBackoffMs: 1 } },
     }).success).toBe(false)
+  })
+})
+
+describe('human gates in the projection', () => {
+  /** A run with a three-node chain ending in a gate. */
+  const gatedRun = (): PipelineState => {
+    let state = foldRecord(empty(), 'plugin:dsh-pipeline/run', runRecord, 100)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'pending', { title: 'Design' }), 101)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('b', 'pending', { title: 'Review', dependsOn: ['a'] }), 102)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('c', 'pending', { title: 'Ship', dependsOn: ['b'], human: true }), 103)
+    return state
+  }
+
+  it('reports the gate a run is holding, with the tasks it can send work back to', () => {
+    let state = gatedRun()
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'done', { output: 'design' }), 110)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('b', 'done', { output: 'review' }), 111)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('c', 'awaiting_human', { output: 'plan', round: 1 }), 112)
+    expect(state.runs[0]?.gates).toEqual([{
+      taskId: 'c',
+      title: 'Ship',
+      round: 1,
+      targets: ['c', 'b', 'a'],
+    }])
+  })
+
+  it('drops the gate once its task is released', () => {
+    let state = gatedRun()
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('c', 'awaiting_human', { output: 'plan' }), 110)
+    expect(state.runs[0]?.gates).toHaveLength(1)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('c', 'done', { output: 'plan' }), 111)
+    // Derived from the task state, so the two can never disagree.
+    expect(state.runs[0]?.gates).toBeUndefined()
+  })
+
+  it('carries the rework round through to the task view', () => {
+    let state = gatedRun()
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'pending', { round: 2 }), 120)
+    expect(state.runs[0]?.tasks.find(task => task.id === 'a')?.round).toBe(2)
+    // An absent round reads as the first, so old rows need no migration.
+    expect(state.runs[0]?.tasks.find(task => task.id === 'b')?.round).toBeUndefined()
+  })
+
+  it('keeps a gate decision record from disturbing the projected run', () => {
+    let state = gatedRun()
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('c', 'awaiting_human', { output: 'plan' }), 110)
+    const before = state.runs[0]
+    // The decision record is history; the task rows are what the views draw.
+    state = foldRecord(state, 'plugin:dsh-pipeline/gate', {
+      version: 1,
+      runId: 'run-1',
+      taskId: 'c',
+      round: 1,
+      state: 'opened',
+    }, 111)
+    expect(state.runs[0]).toEqual(before)
+  })
+
+  it('ignores a malformed gate record rather than trusting it', () => {
+    const state = gatedRun()
+    expect(foldRecord(state, 'plugin:dsh-pipeline/gate', { version: 1, runId: 'run-1' }, 110)).toBe(state)
   })
 })

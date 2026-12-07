@@ -22,6 +22,8 @@ import { PipelineError } from './errors.ts'
 import { agentOptionsOf, resolveTaskConfig, toTaskRuntimeConfig } from './config.ts'
 import type { ResolvedTaskConfig, TaskRuntimeConfig } from './config.ts'
 import { ABORTED, EMPTY_OUTPUT, RUNTIME_UNAVAILABLE, classifyFailure, cascadeFailure, loopFailure } from './failure.ts'
+import { askGateDecision } from './gate.ts'
+import type { UserQuestions } from './confirm.ts'
 import { registerRoutes } from './http.ts'
 import { createProjection } from './projection.ts'
 import type { PipelineState, ProjectedRun } from './projection.ts'
@@ -29,16 +31,17 @@ import { planResume } from './resume.ts'
 import { backoffFor, resolveRetry, shouldRetry } from './retry.ts'
 import type { ResolvedRetry, RetryCeiling } from './retry.ts'
 import { DagRun } from './run.ts'
-import type { TaskAdoption, TaskOutcome, TaskTransition } from './run.ts'
+import type { GateDecision, OpenGate, TaskAdoption, TaskOutcome, TaskSeed, TaskTransition } from './run.ts'
 import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
 import type { TaskRetryRecord } from './records.ts'
 import { buildTemplateRecord, issueMessages, latestVersionAt, matchesFilter, taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
-import { outputWarning, parallelWarning, renderDraftMarkdown } from './preview.ts'
+import { gateWarning, outputWarning, parallelWarning, renderDraftMarkdown } from './preview.ts'
 import type { DraftTarget, StagedPreview, TemplateDraft, TemplateInspection } from './preview.ts'
 import type {
   CreateTemplateInput,
+  GateDecisionRequest,
   ResumeRunRequest,
   RunStatus,
   RunView,
@@ -52,7 +55,7 @@ import type {
 export { PipelineError } from './errors.ts'
 export type { PipelineErrorCode } from './errors.ts'
 export { DagRun } from './run.ts'
-export type { TaskAdoption, TaskOutcome, TaskTransition, DagRunOptions } from './run.ts'
+export type { DagRunOptions, GateDecision, GateHandler, OpenGate, TaskAdoption, TaskOutcome, TaskTransition } from './run.ts'
 export { FAILURE_KINDS, classifyFailure } from './failure.ts'
 export type { FailureEnvelope, FailureKind, FailureSeverity } from './failure.ts'
 export { RETRY_DEFAULTS, resolveRetry, shouldRetry, backoffFor } from './retry.ts'
@@ -60,6 +63,8 @@ export type { RetryPolicy, RetryCeiling, ResolvedRetry } from './retry.ts'
 export { planResume, sameParams } from './resume.ts'
 export type { ResumeDecision, ResumePlan, ResumeRefusal } from './resume.ts'
 export { renderTaskPrompt } from './prompt.ts'
+export { askGateDecision, GATE_APPROVE_LABEL } from './gate.ts'
+export type { GateAskRequest } from './gate.ts'
 export { validateTemplate } from './templates.ts'
 export * from './types.ts'
 
@@ -109,6 +114,12 @@ interface LaunchPlan {
   resumedFrom?: string | undefined
   /** Outputs a resumed run adopts instead of executing, keyed by task id. */
   adopt?: ReadonlyMap<string, TaskAdoption> | undefined
+  /**
+   * Present when this is a re-entry rather than a new run: the run already has
+   * its records and its catalog row, so nothing is written and the graph is
+   * driven from the state the Session log recorded.
+   */
+  reenter?: { runId: string; initial: ReadonlyMap<string, TaskSeed> } | undefined
 }
 
 /** The pipeline service. */
@@ -137,6 +148,14 @@ export class PipelineService extends Service {
   private createChain: Promise<unknown> = Promise.resolve()
   /** Live container activations, keyed by run id, disposed when the run settles. */
   private readonly containerRuns = new Map<string, SubagentActivation>()
+  /**
+   * Re-entries in flight, keyed by run id.
+   *
+   * Rebuilding a parked run is not idempotent under concurrency: two decisions
+   * arriving together would each see no live run and each build a scheduler, and
+   * the second would overwrite the first one's registration.
+   */
+  private readonly reentering = new Map<string, Promise<{ session: Session; dag: DagRun; completion: Promise<void> } | undefined>>()
   /** Serializes catalog writes so the newest-400 prune cannot interleave. */
   private indexChain: Promise<unknown> = Promise.resolve()
   /**
@@ -226,7 +245,7 @@ export class PipelineService extends Service {
     // the host cannot honour should never reach the catalog in the first place.
     for (const task of parsed.tasks) violations.push(...this.inspectTaskConfig(task, parsed.defaults))
     if (violations.length > 0) return { violations, warnings: [], target, markdown: renderDraftMarkdown(draft, target) }
-    const warnings = [parallelWarning(parsed.tasks), outputWarning(parsed.tasks)]
+    const warnings = [parallelWarning(parsed.tasks), outputWarning(parsed.tasks), gateWarning(parsed.tasks)]
       .filter((warning): warning is string => warning !== undefined)
     return { violations, warnings, draft, target, markdown: renderDraftMarkdown(draft, target, warnings) }
   }
@@ -485,7 +504,9 @@ export class PipelineService extends Service {
     }
     const adopt = new Map<string, TaskAdoption>()
     for (const task of decision.plan.tasks) {
-      if (task.adopt) adopt.set(task.id, { output: task.output })
+      // A resume's adoption is a carry-over from another run and says so; a
+      // re-entry into the same run adopts its own steps and does not.
+      if (task.adopt) adopt.set(task.id, { output: task.output, restored: true })
     }
     return this.launch(agent, {
       record,
@@ -548,7 +569,8 @@ export class PipelineService extends Service {
       this.assertProviderSupports(runtime, task.id)
     }
     const session = agent.session
-    const runId = `run-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+    const reenter = plan.reenter
+    const runId = reenter?.runId ?? `run-${randomUUID().replaceAll('-', '').slice(0, 12)}`
     const root = this.ctx.subagents.rootOf(agent)
 
     // A run that dispatches more than one task gets a container Session that
@@ -557,7 +579,11 @@ export class PipelineService extends Service {
     // needs none: its one child already reads unambiguously. A resumed run counts
     // only the tasks it will actually execute — the adopted ones start no child.
     const dispatched = version.tasks.filter(task => plan.adopt?.has(task.id) !== true).length
-    const container = dispatched > 1
+    // A re-entry starts no container: the one the run began with is a durable
+    // Session whose live activation died with the old process, and minting a
+    // second one would give the run two anchors. Its tasks nest under the root
+    // instead — the same degradation `parentOfTask` already documents.
+    const container = reenter === undefined && dispatched > 1
       ? await this.startContainer(root, runId, record.name, version.version, runtimes)
       : undefined
     // Resolved per dispatch, not once: a container that has somehow been
@@ -568,7 +594,8 @@ export class PipelineService extends Service {
     const parentOfTask = (): Agent => this.liveContainer(container) ?? root
 
     const recordedRetry = retryRecord(retries)
-    appendPluginRecord(session, 'plugin:dsh-pipeline/run', {
+    if (reenter === undefined) {
+      appendPluginRecord(session, 'plugin:dsh-pipeline/run', {
       version: 1,
       runId,
       templateId: record.id,
@@ -583,25 +610,27 @@ export class PipelineService extends Service {
       ...recordedRetry === undefined ? {} : { retry: recordedRetry },
       ...container === undefined ? {} : { containerSessionId: container.sessionId },
       ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
-    })
-    for (const task of version.tasks) {
-      const title = taskTitle(task.do)
-      const runtime = runtimes.get(task.id)
-      appendPluginRecord(session, 'plugin:dsh-pipeline/task', {
-        version: 1,
-        runId,
-        taskId: task.id,
-        status: 'pending',
-        ...title === '' ? {} : { title },
-        // Always written, empty included, so a task's edges are never mistaken
-        // for a row recorded before edges existed.
-        dependsOn: [...(task.depends_on ?? [])],
-        // The provider the child will actually start with, not just the authored
-        // override, so the panel names the same provider the run used.
-        ...runtime === undefined ? {} : { agent: runtime.provider },
-        ...runtime?.model === undefined ? {} : { model: runtime.model },
-        ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
       })
+      for (const task of version.tasks) {
+        const title = taskTitle(task.do)
+        const runtime = runtimes.get(task.id)
+        appendPluginRecord(session, 'plugin:dsh-pipeline/task', {
+          version: 1,
+          runId,
+          taskId: task.id,
+          status: 'pending',
+          ...title === '' ? {} : { title },
+          // Always written, empty included, so a task's edges are never mistaken
+          // for a row recorded before edges existed.
+          dependsOn: [...(task.depends_on ?? [])],
+          // The provider the child will actually start with, not just the authored
+          // override, so the panel names the same provider the run used.
+          ...runtime === undefined ? {} : { agent: runtime.provider },
+          ...runtime?.model === undefined ? {} : { model: runtime.model },
+          ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
+          ...task.human === true ? { human: true } : {},
+        })
+      }
     }
     // The catalog row exists before the first task runs, so the global panel can
     // show a run — and its whole graph — from the moment the call returns.
@@ -617,6 +646,7 @@ export class PipelineService extends Service {
         ...runtime === undefined ? {} : { agent: runtime.provider },
         ...runtime?.model === undefined ? {} : { model: runtime.model },
         ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
+        ...task.human === true ? { human: true } : {},
       }
     })
     const index: RunIndexRecord = {
@@ -635,13 +665,16 @@ export class PipelineService extends Service {
       ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
     }
 
-    this.indexRows.set(runId, index)
-    this.persistIndex(runId)
+    if (reenter === undefined) {
+      this.indexRows.set(runId, index)
+      this.persistIndex(runId)
+    }
     const dag = new DagRun({
       tasks: version.tasks,
       ...plan.params === undefined ? {} : { params: plan.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
       ...plan.adopt === undefined ? {} : { adopt: plan.adopt },
+      ...reenter === undefined ? {} : { initial: reenter.initial },
       execute: (task, prompt, signal, started, attempt) =>
         this.executeTask(runId, runtimes.get(task.id), parentOfTask(), task, prompt, signal, started, attempt),
       decideRetry: (task, failure, attempt) => {
@@ -657,6 +690,34 @@ export class PipelineService extends Service {
           appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...enriched })
         })
         this.updateIndexTask(runId, enriched)
+        // A gate is a decision record, not a task state: the task row says the
+        // node is holding, this says whether a person opened, approved, or
+        // returned it, so the history survives a re-rendered graph.
+        if (enriched.status === 'awaiting_human') {
+          this.record(() => {
+            appendPluginRecord(session, 'plugin:dsh-pipeline/gate', {
+              version: 1,
+              runId,
+              taskId: enriched.taskId,
+              round: enriched.round ?? 1,
+              state: 'opened',
+            })
+          })
+        }
+      },
+      askGate: gate => this.askGate(session, root, gate),
+      onGateSettled: (gate, decision, resetTasks) => {
+        this.record(() => {
+          appendPluginRecord(session, 'plugin:dsh-pipeline/gate', {
+            version: 1,
+            runId,
+            taskId: gate.taskId,
+            round: gate.round,
+            state: decision.action === 'approve' ? 'approved' : 'returned',
+            ...decision.action === 'approve' ? {} : { target: decision.target, feedback: decision.feedback },
+            ...resetTasks.length === 0 ? {} : { resetTasks: [...resetTasks] },
+          })
+        })
       },
       onFinish: status => {
         this.record(() => {
@@ -687,6 +748,215 @@ export class PipelineService extends Service {
       })
     this.live.set(runId, { session, dag, completion })
     return this.runView(session, runId)
+  }
+
+  /**
+   * Release a gate the run is holding at, letting its dependents start.
+   *
+   * This is the model-driven half of a gate: the card path settles the same gate
+   * directly, and this exists for the profiles where no card could be shown. The
+   * person's answer is carried here; the call itself decides nothing.
+   * @param agent - the calling agent; the run must belong to its Session.
+   * @param request - which run, which gate, and nothing else.
+   * @returns the run view after the release.
+   * @throws {@link PipelineError} `PIPELINE_GATE_NOT_OPEN` when that gate is not holding.
+   */
+  async approveGate(agent: Agent, request: GateDecisionRequest): Promise<RunView> {
+    return this.settleGate(agent, request, { action: 'approve' })
+  }
+
+  /**
+   * Send a gated task's work back to an earlier task, with the person's reason.
+   *
+   * The target and everything downstream of it start a new round: their outputs
+   * are cleared, their attempt counters reset, and the target's next prompt
+   * carries the reason plus the output the person was looking at. Three nodes can
+   * be rerun by one decision, which is the point — a changed design invalidates
+   * whatever was derived from it.
+   * @param agent - the calling agent; the run must belong to its Session.
+   * @param request - which run and gate, where to send the work, and why.
+   * @returns the run view after the reset.
+   * @throws {@link PipelineError} `PIPELINE_GATE_NOT_OPEN` when that gate is not
+   *   holding, or `PIPELINE_GATE_TARGET_INVALID` for an absent reason or a target
+   *   that is neither the gated task nor one of its ancestors.
+   */
+  async reworkTask(agent: Agent, request: GateDecisionRequest): Promise<RunView> {
+    const target = request.target?.trim() ?? ''
+    const feedback = request.feedback?.trim() ?? ''
+    if (target === '') {
+      throw new PipelineError(
+        'sending work back needs a target task: name the task the person picked, from the gate\'s `targets`',
+        'PIPELINE_GATE_TARGET_INVALID',
+        { violations: ['target: required'] },
+      )
+    }
+    if (feedback === '') {
+      throw new PipelineError(
+        'sending work back needs the person\'s reason: ask them what should change and pass it as `feedback`',
+        'PIPELINE_GATE_TARGET_INVALID',
+        { violations: ['feedback: required'] },
+      )
+    }
+    return this.settleGate(agent, request, { action: 'return', target, feedback })
+  }
+
+  /**
+   * Resolve which gate a request names and apply one decision to it.
+   * @param agent - the calling agent.
+   * @param request - the run, the optional gate id, and the decision data.
+   * @param decision - what to do, already validated.
+   * @returns the run view after the decision.
+   * @throws {@link PipelineError} for an unknown run, an unopened gate, or a
+   *   target that the graph does not allow.
+   */
+  private async settleGate(agent: Agent, request: GateDecisionRequest, decision: GateDecision): Promise<RunView> {
+    const session = agent.session
+    // A run parked at a gate may have lost its scheduler to a restart. The log
+    // still holds everything the run did, so the graph is rebuilt from it and the
+    // decision applies to the same run id rather than to a fresh one.
+    const live = this.live.get(request.runId) ?? await this.reenterOnce(agent, request.runId)
+    if (live === undefined || live.session !== session) {
+      throw new PipelineError(
+        `run ${request.runId} is not running in this process; a gate can only be settled while its run is live`,
+        'PIPELINE_GATE_NOT_OPEN',
+        { violations: ['run: not live'] },
+      )
+    }
+    const open = live.dag.openGates()
+    if (open.length === 0) {
+      throw new PipelineError(
+        `run ${request.runId} is not waiting at a human gate; read the run to see what it is doing`,
+        'PIPELINE_GATE_NOT_OPEN',
+        { violations: ['run: no open gate'] },
+      )
+    }
+    const gate = request.taskId === undefined
+      ? open.length === 1 ? open[0] : undefined
+      : open.find(item => item.taskId === request.taskId)
+    if (gate === undefined) {
+      const named = open.map(item => item.taskId).join(', ')
+      throw new PipelineError(
+        request.taskId === undefined
+          ? `run ${request.runId} holds ${String(open.length)} gates (${named}); name the one to settle with task_id`
+          : `run ${request.runId} has no open gate on "${request.taskId}"; open gates: ${named}`,
+        'PIPELINE_GATE_NOT_OPEN',
+        { violations: [`task_id: ${request.taskId ?? 'required when several gates are open'}`] },
+      )
+    }
+    if (decision.action === 'return' && !gate.targets.includes(decision.target)) {
+      throw new PipelineError(
+        `"${decision.target}" is not upstream of gated task "${gate.taskId}"; send work back to the task itself or one of ${gate.targets.join(', ')}`,
+        'PIPELINE_GATE_TARGET_INVALID',
+        { violations: [`target: expected one of ${gate.targets.join(', ')}`] },
+      )
+    }
+    // Settling first and reading the run afterwards keeps the view consistent
+    // with the decision: the record is appended synchronously by `onGateSettled`.
+    if (!live.dag.settle(gate.taskId, decision)) {
+      throw new PipelineError(
+        `gate "${gate.taskId}" was settled while this decision was being applied; read the run for where it is now`,
+        'PIPELINE_GATE_NOT_OPEN',
+        { violations: ['task_id: gate already settled'] },
+      )
+    }
+    // Let the scheduler reach its next stable point — a released dependent
+    // starts, or a reset task is dispatched — before the caller reads back.
+    await Promise.resolve()
+    return this.runView(session, request.runId)
+  }
+
+  /**
+   * Rebuild a run that a restart left parked at a gate, so its decision still lands.
+   *
+   * A gate is the one state where "the process stopped" does not mean "the run
+   * is over": the work is recorded, a person owes an answer, and redoing the run
+   * to get that answer would spend every token again. So the recorded state is
+   * replayed into a new scheduler under the SAME run id — finished tasks keep
+   * their outputs, the gated task keeps its gate, and the run continues from
+   * there. Nothing is recorded until something new happens, which is why the
+   * re-entry writes no run or task rows.
+   *
+   * Concurrent callers share one rebuild: the second would otherwise overwrite
+   * the first scheduler's registration and lose its completion.
+   * @param agent - the calling agent; the run must belong to its Session.
+   * @param runId - the run to rebuild.
+   * @returns the live run, or `undefined` when there is nothing to rebuild.
+   */
+  private reenterOnce(agent: Agent, runId: string): Promise<{ session: Session; dag: DagRun; completion: Promise<void> } | undefined> {
+    const inFlight = this.reentering.get(runId)
+    if (inFlight !== undefined) return inFlight
+    const started = this.reenter(agent, runId).finally(() => { this.reentering.delete(runId) })
+    this.reentering.set(runId, started)
+    return started
+  }
+
+  /**
+   * Rebuild one parked run from its recorded state.
+   * @param agent - the calling agent; the run must belong to its Session.
+   * @param runId - the run to rebuild.
+   * @returns the live run, or `undefined` when there is nothing to rebuild.
+   */
+  private async reenter(agent: Agent, runId: string): Promise<{ session: Session; dag: DagRun; completion: Promise<void> } | undefined> {
+    const session = agent.session
+    const run = this.projection.stateOf(session).runs.find(item => item.runId === runId)
+    if (run === undefined || run.status !== 'running') return undefined
+    if (!run.tasks.some(task => task.status === 'awaiting_human')) return undefined
+    const record = this.domain.table('templates').get(run.templateId)
+    const version = record?.versions.find(item => item.version === run.templateVersion)
+    if (record === undefined || version === undefined) {
+      this.ctx.logger.warn(`dsh-pipeline: run ${runId} waits at a gate but its template version is gone`)
+      return undefined
+    }
+    const initial = new Map<string, TaskSeed>()
+    for (const task of run.tasks) {
+      initial.set(task.id, {
+        // A task the log recorded as mid-flight was cut off by the restart, so it
+        // is dispatched again; everything settled is replayed as it was.
+        status: task.status === 'in_progress' ? 'pending' : task.status,
+        ...task.output === undefined ? {} : { output: task.output },
+        ...task.attempts === undefined ? {} : { attempt: task.attempts },
+        ...task.round === undefined ? {} : { round: task.round },
+      })
+    }
+    this.ctx.logger.info(`dsh-pipeline: re-entering run ${runId}, which was waiting at a human gate`)
+    await this.launch(agent, {
+      record,
+      version,
+      ...run.params === undefined ? {} : { params: run.params },
+      reenter: { runId, initial },
+    })
+    return this.live.get(runId)
+  }
+
+  /**
+   * Ask whoever can show a card to settle one gate.
+   *
+   * This runs inside the parked scheduler, so it may wait as long as the person
+   * takes. Every failure is swallowed into "nobody decided": a gate that could
+   * not be asked stays open for the tool path, and is never released by default.
+   * @param session - the Session that owns the run.
+   * @param root - its live root agent, which is the only caller the seam accepts.
+   * @param gate - the gate to settle.
+   * @returns the person's decision, or `undefined` when no card could settle it.
+   */
+  private async askGate(session: Session, root: Agent, gate: OpenGate): Promise<GateDecision | undefined> {
+    const titles = new Map<string, string>()
+    for (const task of this.projection.stateOf(session).runs
+      .find(run => run.tasks.some(item => item.id === gate.taskId))?.tasks ?? []) {
+      if (task.title !== undefined) titles.set(task.id, task.title)
+    }
+    try {
+      return await askGateDecision(this.ctx.get('userQuestions') as UserQuestions | undefined, {
+        gate,
+        titles,
+        agent: root,
+      })
+    } catch (error: unknown) {
+      // No connected client, no answerer, an aborted run, or a seam that refused
+      // this caller: all of them leave the gate open, and none of them approve.
+      this.ctx.logger.warn(`dsh-pipeline: the gate on "${gate.taskId}" could not be shown: ${renderError(error)}`)
+      return undefined
+    }
   }
 
   /**
@@ -767,7 +1037,7 @@ export class PipelineService extends Service {
     if (run === undefined) throw new PipelineError(`unknown pipeline run "${runId}"`, 'PIPELINE_RUN_NOT_FOUND')
     if (run.status !== 'running') return
     for (const task of run.tasks) {
-      if (task.status !== 'pending' && task.status !== 'in_progress') continue
+      if (task.status !== 'pending' && task.status !== 'in_progress' && task.status !== 'awaiting_human') continue
       appendPluginRecord(session, 'plugin:dsh-pipeline/task', {
         version: 1,
         runId,
@@ -1330,9 +1600,29 @@ function retryRecord(retries: ReadonlyMap<string, ResolvedRetry>): Record<string
   }]))
 }
 
-/** A recorded `running` run with no live scheduler in this process did not survive the restart. */
+/**
+ * Correct a projected run's status for what the process knows.
+ *
+ * Two corrections live here, because both are facts about this process rather
+ * than about the log: a recorded `running` run with no live scheduler was
+ * interrupted, and a live run whose only unfinished work is a gate is waiting on
+ * a person rather than working.
+ * @param run - the projected run.
+ * @param live - whether a scheduler for it exists in this process.
+ * @returns the run view, status corrected.
+ */
 function withLiveness(run: ProjectedRun, live: boolean): RunView {
-  return run.status === 'running' && !live ? { ...run, status: 'interrupted' } : run
+  if (run.status !== 'running') return run
+  // A gate outranks the liveness check. A parked run has no scheduler in this
+  // process by design — and one a restart dropped is rebuilt from the log the
+  // moment someone decides — so reporting it as `interrupted` would describe work
+  // that stopped as work that broke, and would hide the decision it is asking for.
+  // `pending` does not count as working here: a task blocked by a gate is exactly
+  // what "waiting" means.
+  const waiting = run.tasks.some(task => task.status === 'awaiting_human')
+  const working = run.tasks.some(task => task.status === 'in_progress')
+  if (waiting && !working) return { ...run, status: 'awaiting_human' }
+  return live ? run : { ...run, status: 'interrupted' }
 }
 
 /** Reject when the signal aborts, carrying its reason. */

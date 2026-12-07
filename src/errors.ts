@@ -17,6 +17,9 @@ export type PipelineErrorCode =
   | 'PIPELINE_CONFIRMATION_DECLINED'
   | 'PIPELINE_RUN_CONFLICT'
   | 'PIPELINE_RUN_NOT_RESUMABLE'
+  | 'PIPELINE_GATE_NOT_OPEN'
+  | 'PIPELINE_GATE_TARGET_INVALID'
+  | 'PIPELINE_GATE_UNSETTLED'
 
 /** Typed error for pipeline failures. */
 export class PipelineError extends HarnessError {

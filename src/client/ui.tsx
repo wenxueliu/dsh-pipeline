@@ -9,20 +9,29 @@ import type { Translate } from './contract.ts'
 import { fill } from './locales.ts'
 import type { FailureView, IndexedRunView, RunStatus } from './wire.ts'
 
+/**
+ * Run state as the views draw it: the recorded states plus the two the Host
+ * derives — `interrupted` for a run no process owns, `awaiting_human` for one
+ * that is holding at a gate.
+ */
+export type RunDisplayStatus = RunStatus | 'interrupted' | 'awaiting_human'
+
 /** Icon glyph per run state. */
-const RUN_GLYPH: Record<RunStatus, string> = {
+const RUN_GLYPH: Record<RunDisplayStatus, string> = {
   running: '◐',
+  awaiting_human: '⏸',
   succeeded: '●',
   failed: '✕',
   aborted: '■',
+  interrupted: '⚠',
 }
 
 /**
  * @param t - translator.
- * @param status - run state.
+ * @param status - run state, recorded or derived.
  * @returns the localized status label with its glyph.
  */
-export function runStatusLabel(t: Translate, status: RunStatus): string {
+export function runStatusLabel(t: Translate, status: RunDisplayStatus): string {
   return `${RUN_GLYPH[status]} ${t(`run.status.${status}`)}`
 }
 
