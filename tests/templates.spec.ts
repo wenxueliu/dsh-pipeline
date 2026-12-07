@@ -96,9 +96,9 @@ describe('template schema generations', () => {
     expect(parsed.versions[0]?.tasks[0]?.model).toBeUndefined()
   })
 
-  it('declares v3 while still accepting v1 and v2 rows', () => {
-    expect(templatesDomain.version).toBe(3)
-    expect(templatesDomain.compatibleVersions).toEqual([1, 2])
+  it('declares v4 while still accepting v1 through v3 rows', () => {
+    expect(templatesDomain.version).toBe(4)
+    expect(templatesDomain.compatibleVersions).toEqual([1, 2, 3])
   })
 
   it('reads a row without lifecycle fields as a live template', () => {
@@ -250,5 +250,44 @@ describe('buildTemplateRecord', () => {
     const record = buildTemplateRecord(existing, { name: 'tech-article', tasks, defaults: { provider: 'spawn' } }, 'x', 9_000)
     expect(record.versions[1]?.defaults).toEqual({ provider: 'spawn' })
     expect(record.versions[0]?.defaults).toBeUndefined()
+  })
+})
+
+describe('retry policy schema', () => {
+  const withRetry = (retry: unknown) => ({
+    id: 'tpl-retry',
+    name: 'retried',
+    currentVersion: 1,
+    versions: [{
+      version: 1,
+      createdAt: 1,
+      tasks: [{ id: 'a', do: 'work', retry }],
+    }],
+  })
+
+  it('accepts a policy on a task and on the version defaults', () => {
+    expect(templateRecordSchema.safeParse(withRetry({ maxAttempts: 3, backoffMs: 500 })).success).toBe(true)
+    const shared = {
+      ...withRetry(undefined),
+      versions: [{
+        version: 1,
+        createdAt: 1,
+        tasks: [{ id: 'a', do: 'work' }],
+        defaults: { retry: { maxAttempts: 2, maxBackoffMs: 10_000 } },
+      }],
+    }
+    expect(templateRecordSchema.safeParse(shared).success).toBe(true)
+  })
+
+  it('rejects a policy that reaches outside the schema\u2019s bounds', () => {
+    expect(templateRecordSchema.safeParse(withRetry({ maxAttempts: 0 })).success).toBe(false)
+    expect(templateRecordSchema.safeParse(withRetry({ maxAttempts: 99 })).success).toBe(false)
+    expect(templateRecordSchema.safeParse(withRetry({ backoffMs: -1 })).success).toBe(false)
+    expect(templateRecordSchema.safeParse(withRetry({ wait: 5 })).success).toBe(false)
+  })
+
+  it('stays readable for a version that authored no policy', () => {
+    const parsed = templateRecordSchema.parse(withRetry(undefined))
+    expect(parsed.versions[0]?.tasks[0]?.retry).toBeUndefined()
   })
 })

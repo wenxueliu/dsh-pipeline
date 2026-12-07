@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Pipeline tools",
-    "description": "The two tools an agent drives pipelines with: pipeline_template validates a task graph in two steps (preview, then create behind a blocking confirmation) and manages renaming, archiving, and unarchiving; pipeline_run starts, polls, lists, aborts, and deletes runs."
+    "description": "The two tools an agent drives pipelines with: pipeline_template validates a task graph in two steps (preview, then create behind a blocking confirmation), manages renaming, archiving, and unarchiving, and carries an opt-in retry policy per task or per version; pipeline_run starts, polls, lists, resumes, aborts, and deletes runs, and reports each task's attempts and failure kind."
   }
 }

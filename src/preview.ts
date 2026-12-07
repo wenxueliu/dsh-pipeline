@@ -100,6 +100,17 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
     lines.push('')
     lines.push(`**Execution order.** ${edges}`)
   }
+  // A retry policy spends money the user is approving, so it belongs on the card
+  // rather than only in the JSON behind the Config tab.
+  const retried = draft.tasks
+    .map(task => ({ id: task.id, policy: task.retry }))
+    .filter(entry => entry.policy?.maxAttempts !== undefined && entry.policy.maxAttempts > 1)
+  const shared = draft.defaults?.retry?.maxAttempts
+  if (retried.length > 0 || (shared !== undefined && shared > 1)) {
+    lines.push('')
+    const parts = retried.map(entry => `\`${entry.id}\` ${describeRetryPolicy(entry.policy)}`)
+    lines.push(`**Retries.** ${parts.length > 0 ? parts.join(', ') : `every task ${describeRetryPolicy(draft.defaults?.retry)}`}. A failed attempt retries in a fresh Session after the stated wait; dependents wait for the task to settle.`)
+  }
   if (draft.defaults !== undefined) {
     const shared = describeDefaults(draft.defaults)
     if (shared !== '') {
@@ -140,6 +151,18 @@ function describeDefaults(defaults: TaskDefaultsView): string {
   if (defaults.maxTokens !== undefined) parts.push(`max tokens \`${String(defaults.maxTokens)}\``)
   if (defaults.agentPreset !== undefined) parts.push(`agent preset \`${defaults.agentPreset}\``)
   return parts.join(', ')
+}
+
+/**
+ * Render one retry policy for the review card.
+ * @param policy - the policy, or `undefined` when none is authored.
+ * @returns a short phrase such as "2 attempts, 1s apart".
+ */
+function describeRetryPolicy(policy: TaskDefaultsView['retry']): string {
+  if (policy === undefined) return 'no retry'
+  const attempts = policy.maxAttempts ?? 1
+  const wait = policy.backoffMs === undefined ? '' : `, ${String(policy.backoffMs)}ms apart`
+  return `${String(attempts)} attempt${attempts === 1 ? '' : 's'}${wait}`
 }
 
 /**

@@ -50,7 +50,13 @@ function harness(overrides: Partial<PipelineService> = {}) {
     listTemplates: () => [template],
     getIndexedRun: (id: string) => (id === run.runId ? run : undefined),
     findTemplate: (id: string) => (id === template.id ? template : undefined),
-    runtimeDefaults: () => ({ defaultProvider: 'spawn', maxConcurrentTasks: 4, taskTimeoutMs: 1_000 }),
+    runtimeDefaults: () => ({
+      defaultProvider: 'spawn',
+      maxConcurrentTasks: 4,
+      taskTimeoutMs: 1_000,
+      maxTaskAttempts: 5,
+      maxRetryBackoffMs: 30_000,
+    }),
     getStagedPreview: (sessionId: string) => (sessionId === 'session-1' ? staged : undefined),
     ...overrides,
   } as unknown as PipelineService
@@ -117,7 +123,13 @@ describe('handleCatalogRequest', () => {
 
   it('serves one template with its runs', async () => {
     expect(await handleCatalogRequest(service, get(`${TEMPLATES_ROUTE}/${template.id}`)).then(response => response.json()))
-      .toEqual({ template, runs: [run], defaults: { defaultProvider: 'spawn' } })
+      .toEqual({
+        template,
+        runs: [run],
+        // The retry ceiling belongs to the host, not the template, so the config
+        // view gets it from the detail answer rather than guessing it client-side.
+        defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+      })
   })
 
   it('serves the draft one Session is confirming', async () => {

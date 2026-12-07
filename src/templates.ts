@@ -8,6 +8,17 @@ import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { TaskDefinition, TemplateFilter } from './types.ts'
 
+/**
+ * A retry policy as stored. Everything is optional so a version that only wants
+ * "try twice" can leave the backoff to the host's defaults; the ceiling in
+ * `resolveRetry` is what finally bounds it.
+ */
+export const retryPolicySchema = z.object({
+  maxAttempts: z.number().int().min(1).max(5).optional(),
+  backoffMs: z.number().int().min(0).max(60_000).optional(),
+  maxBackoffMs: z.number().int().min(0).max(600_000).optional(),
+}).strict()
+
 /** One task definition as stored. */
 export const taskDefinitionSchema = z.object({
   id: z.string().trim().min(1).max(80),
@@ -19,6 +30,7 @@ export const taskDefinitionSchema = z.object({
   maxTokens: z.number().int().positive().max(1_000_000).optional(),
   agentPreset: z.string().trim().min(1).max(80).optional(),
   output: z.string().trim().min(1).max(400).optional(),
+  retry: retryPolicySchema.optional(),
 }).strict()
 
 /**
@@ -31,6 +43,7 @@ export const templateDefaultsSchema = z.object({
   reasoningEffort: z.string().trim().min(1).max(40).optional(),
   maxTokens: z.number().int().positive().max(1_000_000).optional(),
   agentPreset: z.string().trim().min(1).max(80).optional(),
+  retry: retryPolicySchema.optional(),
 }).strict()
 
 /** One immutable template version. */
@@ -69,11 +82,12 @@ export type TemplateVersion = z.infer<typeof templateVersionSchema>
 /** The template catalog domain. */
 export const templatesDomain = defineDomain({
   name: 'dsh_pipeline_templates',
-  // 3: templates carry `archived` and `updatedAt`.
-  version: 3,
+  // 4: tasks and defaults may carry a `retry` policy.
+  version: 4,
   // v1 rows lack `defaults` and the new task fields; v1/v2 lack the lifecycle
-  // fields. All of them are optional, so older rows stay readable unchanged.
-  compatibleVersions: [1, 2],
+  // fields, v3 the retry policy. All of them are optional, so older rows stay
+  // readable unchanged.
+  compatibleVersions: [1, 2, 3],
   tables: { templates: domainTable<string, TemplateRecord>(templateRecordSchema) },
 })
 

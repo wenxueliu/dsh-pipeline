@@ -7,6 +7,7 @@
 
 import { z } from 'zod'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { FailureEnvelope } from './failure.ts'
 import type { RunStatus, TaskStatus } from './types.ts'
 
 /** Task states in lifecycle order. */
@@ -38,7 +39,21 @@ export const runRecordSchema = z.object({
    * before the resolver existed; those runs used the provider alone.
    */
   config: z.record(z.string(), taskConfigSchema).optional(),
+  /** The terminal run this one continues; written only by a resume. */
+  resumedFrom: z.string().min(1).optional(),
 })
+
+/** The classified envelope behind one failed attempt, as the log records it. */
+export const failureEnvelopeSchema = z.object({
+  kind: z.enum(['HARD', 'SILENT', 'CASCADE', 'LOOP']),
+  severity: z.enum(['LOW', 'MEDIUM', 'HIGH']),
+  retryable: z.boolean(),
+  message: z.string(),
+  attempt: z.number().int().nonnegative(),
+  observedAt: z.number(),
+  evidence: z.record(z.string(), z.string()).optional(),
+  causedBy: z.array(z.string().min(1)).optional(),
+}).strict()
 
 /** One task transition, appended for every state change including the initial `pending` rows. */
 export const taskRecordSchema = z.object({
@@ -59,6 +74,14 @@ export const taskRecordSchema = z.object({
   childSessionId: z.string().min(1).optional(),
   output: z.string().optional(),
   error: z.string().optional(),
+  /** 1-based attempt this transition belongs to; absent in records before attempts. */
+  attempt: z.number().int().positive().optional(),
+  /** The classified failure behind a `failed` transition. */
+  failure: failureEnvelopeSchema.optional(),
+  /** Why a task was skipped: the failed dependency, or `abort`. */
+  skippedBy: z.string().min(1).optional(),
+  /** Set when a resumed run adopted this task's output instead of running it. */
+  restored: z.boolean().optional(),
 })
 
 /** Run termination; the last record a run writes. */
@@ -87,6 +110,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       templateVersion: number
       params?: JsonValue
       config?: Record<string, TaskConfigRecord>
+      resumedFrom?: string
     }
     /** One task state transition within a run. */
     'plugin:dsh-pipeline/task': {
@@ -102,6 +126,10 @@ declare module '@deepseek-ai/dsh-session/types' {
       childSessionId?: string
       output?: string
       error?: string
+      attempt?: number | undefined
+      failure?: FailureEnvelope | undefined
+      skippedBy?: string | undefined
+      restored?: boolean | undefined
     }
     /** Terminal state of one run. */
     'plugin:dsh-pipeline/status': {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createProjection, foldRecord } from '../src/projection.ts'
 import type { PipelineState } from '../src/projection.ts'
+import { runRecordSchema, taskRecordSchema } from '../src/records.ts'
 
 const empty = (): PipelineState => ({ sessionId: 'session-1', inherited: 0, runs: [] })
 
@@ -46,7 +47,96 @@ describe('pipeline projection fold', () => {
 })
 
 describe('pipeline projection definition', () => {
-  it('bumps the cached state version for the graph fields', () => {
-    expect(createProjection().stateVersion).toBe(4)
+  it('bumps the cached state version for attempts, failure, and resume', () => {
+    expect(createProjection().stateVersion).toBe(5)
+  })
+})
+
+describe('attempt and failure records', () => {
+  it('accepts a task record carrying an attempt and an envelope', () => {
+    const parsed = taskRecordSchema.safeParse({
+      version: 1,
+      runId: 'run-1',
+      taskId: 'a',
+      status: 'failed',
+      attempt: 2,
+      failure: {
+        kind: 'LOOP',
+        severity: 'HIGH',
+        retryable: false,
+        message: 'gave up',
+        attempt: 2,
+        observedAt: 1,
+      },
+    })
+    expect(parsed.success).toBe(true)
+  })
+
+  it('rejects an unknown failure kind so the log cannot invent one', () => {
+    const parsed = taskRecordSchema.safeParse({
+      version: 1,
+      runId: 'run-1',
+      taskId: 'a',
+      status: 'failed',
+      failure: { kind: 'PARTIAL', severity: 'LOW', retryable: false, message: 'x', attempt: 1, observedAt: 1 },
+    })
+    expect(parsed.success).toBe(false)
+  })
+
+  it('reads a record written before attempts existed', () => {
+    const parsed = taskRecordSchema.parse({ version: 1, runId: 'run-1', taskId: 'a', status: 'done' })
+    expect(parsed.attempt).toBeUndefined()
+    expect(parsed.failure).toBeUndefined()
+    expect(parsed.restored).toBeUndefined()
+  })
+
+  it('carries resumedFrom on a run record', () => {
+    const parsed = runRecordSchema.parse({
+      version: 1,
+      runId: 'run-2',
+      templateId: 'tpl-1',
+      templateVersion: 1,
+      resumedFrom: 'run-1',
+    })
+    expect(parsed.resumedFrom).toBe('run-1')
+  })
+})
+
+describe('attempts and failures in the projection', () => {
+  it('keeps the retry count and reopens the task when a later attempt starts', () => {
+    let state = foldRecord(empty(), 'plugin:dsh-pipeline/run', runRecord, 100)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'in_progress', { attempt: 1 }), 101)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'failed', {
+      attempt: 1,
+      error: 'boom',
+      failure: { kind: 'HARD', severity: 'HIGH', retryable: true, message: 'boom', attempt: 1, observedAt: 102 },
+    }), 102)
+    expect(state.runs[0]?.tasks[0]).toMatchObject({ status: 'failed', attempts: 1, endedAt: 102 })
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'in_progress', { attempt: 2 }), 105)
+    const task = state.runs[0]?.tasks[0]
+    expect(task?.status).toBe('in_progress')
+    // The earlier attempt's end and message belong to that attempt, not to the
+    // task's current state.
+    expect(task?.endedAt).toBeUndefined()
+    expect(task?.error).toBeUndefined()
+    expect(task?.attempts).toBe(2)
+  })
+
+  it('marks a task a resumed run adopted', () => {
+    let state = foldRecord(empty(), 'plugin:dsh-pipeline/run', runRecord, 100)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'done', { output: 'carried', restored: true }), 101)
+    expect(state.runs[0]?.tasks[0]).toMatchObject({ status: 'done', output: 'carried', restored: true })
+  })
+
+  it('carries the predecessor id from the run record', () => {
+    const state = foldRecord(empty(), 'plugin:dsh-pipeline/run', { ...runRecord, resumedFrom: 'run-0' }, 100)
+    expect(state.runs[0]?.resumedFrom).toBe('run-0')
+  })
+
+  it('does not invent attempts for records written before them', () => {
+    let state = foldRecord(empty(), 'plugin:dsh-pipeline/run', runRecord, 100)
+    state = foldRecord(state, 'plugin:dsh-pipeline/task', taskRecord('a', 'done', { output: 'x' }), 101)
+    expect(state.runs[0]?.tasks[0]?.attempts).toBeUndefined()
+    expect(state.runs[0]?.tasks[0]?.failure).toBeUndefined()
   })
 })

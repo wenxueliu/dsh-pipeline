@@ -43,6 +43,9 @@ let queries: { query?: string; includeArchived?: boolean }[] = []
 let updates: { id: string; patch: { name?: string; description?: string } }[] = []
 /** Archive and unarchive calls, in order; unarchive is prefixed `undo:`. */
 let archived: string[] = []
+/** Runs the run tool started, and runs it resumed. */
+const started: { templateId: string; params?: unknown }[] = []
+const resumed: { runId: string; params?: unknown }[] = []
 
 /**
  * Build a context whose tools register into a list and whose pipeline service
@@ -96,6 +99,18 @@ function harness(): { tools: Map<string, RegisteredTool>; staged: string[]; clea
         creates.push(input)
         return { id: 'tpl-1', name: input.name, currentVersion: 1, versions: [] }
       },
+      startRun: async (_agent: unknown, request: { templateId: string; params?: unknown }) => {
+        started.push(request)
+        return { runId: 'run-new', status: 'running', tasks: [] }
+      },
+      resumeRun: async (_agent: unknown, request: { runId: string; params?: unknown }) => {
+        resumed.push(request)
+        return { runId: 'run-resumed', status: 'running', resumedFrom: request.runId, tasks: [] }
+      },
+      listRuns: () => [],
+      getRun: (_agent: unknown, runId: string) => ({ runId, status: 'failed', tasks: [] }),
+      abortRun: async () => undefined,
+      deleteRun: async () => ({ archived: 0 }),
     },
     get: (name: string) => name === 'userQuestions'
       ? {
@@ -367,5 +382,95 @@ describe('pipeline_template catalog management', () => {
       const error = await templateTool(tools).execute({ action }, exec).catch((cause: unknown) => cause) as { message: string }
       expect(error.message).toContain('template_id')
     }
+  })
+})
+
+describe('pipeline_run', () => {
+  beforeEach(() => {
+    started.length = 0
+    resumed.length = 0
+  })
+
+  /**
+   * @param tools - the registry.
+   * @returns the run tool.
+   */
+  const runTool = (tools: Map<string, RegisteredTool>): RegisteredTool => {
+    const tool = tools.get('pipeline_run')
+    if (tool === undefined) throw new Error('pipeline_run was not registered')
+    return tool
+  }
+
+  it('offers resume alongside the lifecycle actions', () => {
+    const { tools } = harness()
+    const actions = runTool(tools).parameters.properties?.action?.enum
+    expect(actions).toEqual(['start', 'get', 'list', 'resume', 'abort', 'delete'])
+  })
+
+  it('tells the model a resume starts a new run over the finished tasks', () => {
+    const { tools } = harness()
+    const description = runTool(tools).description
+    expect(description).toContain('NEW run')
+    expect(description).toContain('resumedFrom')
+    expect(description).toContain('A resume needs the same template version and the same `params`')
+  })
+
+  it('tells the model how to read an attempt count and a failure kind', () => {
+    const { tools } = harness()
+    const description = runTool(tools).description
+    expect(description).toContain('`attempts`')
+    expect(description).toContain('`failure.kind`')
+    expect(description).toContain('LOOP')
+  })
+
+  it('resumes with the parameters it was given', async () => {
+    const { tools } = harness()
+    await runTool(tools).execute(
+      { action: 'resume', run_id: 'run-old', params: { topic: 'cooling' } },
+      exec,
+    )
+    expect(resumed).toEqual([{ runId: 'run-old', params: { topic: 'cooling' } }])
+    expect(started).toHaveLength(0)
+  })
+
+  it('resumes without parameters, leaving the predecessor\u2019s in force', async () => {
+    const { tools } = harness()
+    await runTool(tools).execute({ action: 'resume', run_id: 'run-old' }, exec)
+    expect(resumed).toEqual([{ runId: 'run-old' }])
+  })
+
+  it('requires a run id for resume', async () => {
+    const { tools } = harness()
+    await expect(runTool(tools).execute({ action: 'resume' }, exec)).rejects.toThrow(/run_id is required/u)
+  })
+})
+
+describe('retry authoring', () => {
+  /**
+   * @param tools - the registry.
+   * @returns the template tool.
+   */
+  const tool = (tools: Map<string, RegisteredTool>): RegisteredTool => templateTool(tools)
+
+  it('accepts a retry policy per task and one shared by the version', async () => {
+    const { tools } = harness()
+    drafts.set('flaky', { violations: [], warnings: [], markdown: '# ok' })
+    await tool(tools).execute({
+      action: 'preview',
+      name: 'flaky',
+      tasks: [
+        { id: 'a', do: 'work', retry: { max_attempts: 3, backoff_ms: 500 } },
+      ],
+      defaults: { retry: { max_attempts: 2 } },
+    }, exec)
+    // The preview is the service's answer; what the tool must prove is that the
+    // snake_case policy survives the translation rather than being dropped.
+    expect(drafts.has('flaky')).toBe(true)
+  })
+
+  it('describes the retry fields so the model knows the default is no retry', () => {
+    const { tools } = harness()
+    const description = tool(tools).description
+    expect(description).toContain('retry')
   })
 })

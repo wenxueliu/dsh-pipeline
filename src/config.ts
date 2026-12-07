@@ -19,7 +19,7 @@
  */
 
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
-import type { TaskDefinition } from './types.ts'
+import type { RetryPolicyView, TaskDefinition } from './types.ts'
 
 /** The knobs one task's child Session can be started with. */
 export interface TaskRuntimeConfig {
@@ -42,6 +42,15 @@ export interface TemplateDefaults {
   reasoningEffort?: string | undefined
   maxTokens?: number | undefined
   agentPreset?: string | undefined
+  /** Retry policy every task without its own inherits. */
+  retry?: RetryPolicyView | undefined
+}
+
+/** A task's retry policy, flattened for the resolver. */
+export interface RetryDefaults {
+  maxAttempts?: number | undefined
+  backoffMs?: number | undefined
+  maxBackoffMs?: number | undefined
 }
 
 /** Where one resolved field came from, for the config view. */
@@ -150,6 +159,18 @@ export function agentOptionsOf(runtime: TaskRuntimeConfig): {
     ...runtime.maxTokens === undefined ? {} : { maxTokens: runtime.maxTokens },
   }
   return Object.keys(options).length === 0 ? undefined : options
+}
+
+/**
+ * Report whether a task carries its own retry policy.
+ *
+ * Retry is not a runtime knob — it never reaches the child Session — so it stays
+ * out of {@link TaskRuntimeConfig} and gets its own answer for the config view.
+ * @param task - the task definition.
+ * @returns the authored policy, or `undefined` when the task declares none.
+ */
+export function authoredRetry(task: TaskDefinition): RetryPolicyView | undefined {
+  return task.retry
 }
 
 /**

@@ -7,6 +7,17 @@
  */
 
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { FailureEnvelope } from './failure.ts'
+
+/** How many attempts a task may use and how long to wait between them. */
+export type RetryPolicyView = {
+  /** Total attempts allowed, including the first; 1 (or absent) means no retry. */
+  maxAttempts?: number | undefined
+  /** Base wait before the first retry, in milliseconds. */
+  backoffMs?: number | undefined
+  /** Cap on a single wait, in milliseconds. */
+  maxBackoffMs?: number | undefined
+}
 
 /** One task in a template version. */
 export type TaskDefinition = {
@@ -28,6 +39,8 @@ export type TaskDefinition = {
   agentPreset?: string | undefined
   /** Expected artifact, passed to the child as a hint. */
   output?: string | undefined
+  /** Retry policy for this task; overrides the version's shared policy. */
+  retry?: RetryPolicyView | undefined
 }
 
 /** Task lifecycle; skipped covers tasks whose dependencies failed or whose run was aborted. */
@@ -54,6 +67,8 @@ export type TaskDefaultsView = {
   reasoningEffort?: string | undefined
   maxTokens?: number | undefined
   agentPreset?: string | undefined
+  /** Retry policy every task without its own inherits. */
+  retry?: RetryPolicyView | undefined
 }
 
 /** One template with every version ever created. */
@@ -91,6 +106,12 @@ export type TaskView = {
   error?: string | undefined
   startedAt?: number | undefined
   endedAt?: number | undefined
+  /** Attempts used so far, this one included; a task with no retry policy reports 1. */
+  attempts?: number | undefined
+  /** The latest failed attempt's classified envelope. */
+  failure?: FailureEnvelope | undefined
+  /** Set when the run adopted this task's output instead of executing it. */
+  restored?: boolean | undefined
 }
 
 /** One run as read back from the session log. */
@@ -102,6 +123,8 @@ export type RunView = {
   startedAt: number
   endedAt?: number | undefined
   params?: JsonValue | undefined
+  /** The earlier run this one continues, when it is a resume. */
+  resumedFrom?: string | undefined
   tasks: TaskView[]
 }
 
@@ -122,5 +145,15 @@ export type StartRunRequest = {
   templateVersion?: number | undefined
   params?: JsonValue | undefined
   /** Run-level subagent provider override for tasks without their own `agent`. */
+  agent?: string | undefined
+}
+
+/** Input for {@link PipelineService.resumeRun}. */
+export type ResumeRunRequest = {
+  /** The terminal run to continue. */
+  runId: string
+  /** Parameters for the new run; must match the predecessor exactly. */
+  params?: JsonValue | undefined
+  /** Run-level provider override, as for a fresh start. */
   agent?: string | undefined
 }

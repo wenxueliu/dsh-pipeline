@@ -7,7 +7,7 @@
 import type { ReactNode } from 'react'
 import type { Translate } from './contract.ts'
 import { fill } from './locales.ts'
-import type { IndexedRunView, RunStatus } from './wire.ts'
+import type { FailureView, IndexedRunView, RunStatus } from './wire.ts'
 
 /** Icon glyph per run state. */
 const RUN_GLYPH: Record<RunStatus, string> = {
@@ -42,6 +42,46 @@ export function elapsed(t: Translate, startedAt: number, endedAt: number | undef
   return seconds < 60
     ? fill(t('duration.seconds'), { s: seconds })
     : fill(t('duration.minutes'), { m: Math.floor(seconds / 60), s: seconds % 60 })
+}
+
+/**
+ * The localized name of a failure kind, as the run's own vocabulary.
+ * @param t - translator.
+ * @param failure - the classified envelope.
+ * @returns the kind label, with the severity beside it.
+ */
+export function failureLabel(t: Translate, failure: FailureView): string {
+  return `${t(`failure.kind.${failure.kind}`)} · ${t(`failure.severity.${failure.severity}`)}`
+}
+
+/**
+ * A compact attempt and failure line for a table cell.
+ *
+ * The status word alone cannot say "tried twice, then gave up" or "skipped
+ * because its dependency failed", and those are exactly the two things a reader
+ * of a run wants next. Kept to one line so it fits a cell.
+ * @param props - the task's attempt count and envelope, plus the translator.
+ * @returns the line, or nothing when the first attempt settled normally.
+ */
+export function AttemptLine({ attempts, failure, t }: {
+  attempts?: number | undefined
+  failure?: FailureView | undefined
+  t: Translate
+}) {
+  const count = attempts ?? 1
+  if (count <= 1 && failure === undefined) return null
+  return (
+    <span className="dsh-pipeline-attempts">
+      {count > 1 ? <span className="dsh-pipeline-tag">{fill(t('task.attemptCountInferred'), { n: count })}</span> : null}
+      {failure === undefined
+        ? null
+        : (
+          <span className="dsh-pipeline-tag" data-kind={failure.kind} title={failure.message}>
+            {failureLabel(t, failure)}
+          </span>
+        )}
+    </span>
+  )
 }
 
 /**

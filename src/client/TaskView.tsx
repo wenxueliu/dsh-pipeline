@@ -15,7 +15,7 @@
 import type { Translate } from './contract.ts'
 import { fill } from './locales.ts'
 import type { IndexedRunView, IndexedTaskView, TemplateVersionView, TaskConfigView } from './wire.ts'
-import { elapsed, runStatusLabel } from './ui.tsx'
+import { failureLabel, elapsed, runStatusLabel } from './ui.tsx'
 
 /** Props of the task detail view. */
 export interface TaskViewProps {
@@ -89,6 +89,16 @@ export function TaskView({
           <dt>{t('runs.colStatus')}</dt>
           <dd><span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span></dd>
         </div>
+        {(task.attempts ?? 1) > 1 || task.restored === true ? (
+          <div>
+            <dt>{t('task.attempts')}</dt>
+            <dd className="dsh-pipeline-mono">
+              {task.restored === true
+                ? t('task.restored')
+                : fill(t('task.attemptCountInferred'), { n: task.attempts ?? 1 })}
+            </dd>
+          </div>
+        ) : null}
         <div>
           <dt>{t('task.duration')}</dt>
           <dd className="dsh-pipeline-mono">{span ?? '—'}</dd>
@@ -115,6 +125,10 @@ export function TaskView({
           </dd>
         </div>
       </dl>
+
+      {task.restored === true
+        ? <p className="dsh-pipeline-pageNote">{t('task.restoredHint')}</p>
+        : null}
 
       <section className="dsh-pipeline-section">
         <header className="dsh-pipeline-sectionHead">
@@ -180,8 +194,35 @@ export function TaskView({
         <header className="dsh-pipeline-sectionHead">
           <h2 className="dsh-pipeline-sectionTitle">{task.error === undefined ? t('task.output') : t('task.errorTitle')}</h2>
         </header>
-        {task.error === undefined ? null : (
-          <p className="dsh-pipeline-error dsh-pipeline-errorCell">{task.error}</p>
+        {task.failure === undefined ? null : (
+          <>
+            <p className="dsh-pipeline-dagAsideMeta">
+              <span className="dsh-pipeline-tag" data-kind={task.failure.kind}>{failureLabel(t, task.failure)}</span>{' '}
+              <span className="dsh-pipeline-tag">
+                {task.failure.retryable ? t('task.failureRetryable') : t('task.failureTerminal')}
+              </span>
+              {task.failure.causedBy === undefined || task.failure.causedBy.length === 0
+                ? null
+                : (
+                  <span className="dsh-pipeline-attempts">
+                    {t('task.failureCausedBy')}{' '}
+                    {task.failure.causedBy.map(id => (
+                      <button
+                        key={id}
+                        type="button"
+                        className="dsh-pipeline-versionChip"
+                        onClick={() => { onSelectTask(id) }}
+                      >
+                        {id}
+                      </button>
+                    ))}
+                  </span>
+                )}
+            </p>
+          </>
+        )}
+        {task.error === undefined && task.failure === undefined ? null : (
+          <p className="dsh-pipeline-error dsh-pipeline-errorCell">{task.error ?? task.failure?.message ?? ''}</p>
         )}
         {task.output === undefined
           ? (

@@ -116,7 +116,7 @@ To stop mid-run, say "abort that run". The agent calls `pipeline_run` with `acti
 ### Worth knowing
 
 - Every task runs in **its own new Session**, which sees none of your conversation with the main agent. Write each task's `do` as a complete, self-contained instruction; the child gets only `do`, the run `params`, and its upstream tasks' outputs.
-- Tasks are wired by `depends_on`. When one fails, its transitive dependents are skipped and the run is recorded as `failed`.
+- Tasks are wired by `depends_on`. When one fails, its transitive dependents are skipped and the run is recorded as `failed` — after its attempts are spent, if it has a `retry` policy. A run that stopped with unfinished tasks can be **resumed** as a new run that keeps the finished ones.
 - Provider failures (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`) are raised at **create** time now — `preview` reports them and `create` refuses — so a template no run could start never reaches the catalog. They are re-checked when a run starts, since a provider can disappear afterwards; see the next section.
 
 ## Configuration
@@ -133,7 +133,9 @@ There are two layers of configuration, and it is worth knowing which is which be
 |---|---|---|
 | `defaultProvider` | `spawn` | Session provider for tasks that set neither `agent` nor a template default |
 | `maxConcurrentTasks` | `4` | Tasks executing at once |
-| `taskTimeoutMs` | `7_200_000` | Per-task wall-clock limit |
+| `taskTimeoutMs` | `7_200_000` | Per-attempt wall-clock limit |
+| `maxTaskAttempts` | `5` | Ceiling on a template's `retry.max_attempts`; a template may ask for fewer, never more |
+| `maxRetryBackoffMs` | `30_000` | Ceiling on any single retry wait |
 
 **A task's child composition** is a third thing, and DSH owns it: an Agent preset is a Cordis plugin row (`@deepseek-ai/dsh-agent-preset`), declared through a bundle patch and installed with `plugin_manager`. The preset registry scans no directory and accepts no preset path — a preset is a declaration in the profile, not a file. A task names one with `agentPreset`.
 
@@ -158,6 +160,61 @@ Every resolved field keeps its provenance, and the template page's **Config** ta
 
 A template may name a provider/model/preset combination the host cannot honour; that is checked when the draft is previewed and created (`PIPELINE_PROVIDER_UNAVAILABLE`, `PIPELINE_CAPABILITY_UNAVAILABLE`), and again before any task starts, because the registry can change in between. It cannot, however, know whether a *model id* is callable on the provider's wire API — that failure surfaces on the task, whose `error` now carries the provider's own message (for example "model X must be called via /provider/v1/messages").
 
+## Retries, failures, and resuming a run
+
+These three share one state model, so they read together:
+
+- a **task** may be *attempted* more than once;
+- each attempt that fails carries a classified **failure envelope**;
+- a **resume** finishes a terminal run as a new run over the tasks that already finished.
+
+### Retry is a policy you opt into
+
+A task is tried once unless something asks for more. `retry` takes `max_attempts`, `backoff_ms`, and `max_backoff_ms`, and it may sit on one task or on the version's `defaults` for every node:
+
+```sh
+pipeline_template { "action": "preview", "name": "digest",
+  "defaults": { "retry": { "max_attempts": 2, "backoff_ms": 2000 } },
+  "tasks": [
+    { "id": "fetch", "do": "Fetch the feed", "retry": { "max_attempts": 4 } },
+    { "id": "write", "do": "Write the digest", "depends_on": ["fetch"] }
+  ] }
+```
+
+Omitted means one attempt, which is why every template written before retry existed behaves exactly as it did. The plugin config is a **ceiling**, not a default (`maxTaskAttempts`, `maxRetryBackoffMs`): a durable template cannot spend more of the operator's budget than the operator allowed.
+
+A retry starts a **fresh child Session**, deliberately. Continuing the failed Session would let the second attempt inherit whatever went wrong in the first, and it would break the rule that makes tasks reproducible: a task sees its instruction, the run parameters, and its upstream outputs — nothing else. The price is that a retry cannot recover work in place; if a node must do that, split it into two tasks.
+
+The wait is exponential from `backoff_ms`, capped by `max_backoff_ms`, with no jitter — an operator can predict what a flaky node costs. A task waiting out a backoff keeps its concurrency slot, so a burst of retries cannot overrun `maxConcurrentTasks` once their timers fire together. Dependents are skipped **after** the attempts are exhausted, not after the first failure.
+
+### A failure is classified, not just stringified
+
+Every failed attempt records an envelope: `kind`, `severity`, `retryable`, `message`, `attempt`, `observedAt`, and `causedBy`. Only four kinds are declared, because those are the four this host can actually observe ([ADR 0006](docs/adr/0006-classify-only-observable-failures.md)):
+
+| Kind | What the host saw | Retryable |
+|---|---|---|
+| `HARD` | the provider is missing or cannot honour the runtime; the activation or the child stopped with an error; the attempt timed out | only for a transient stop or a timeout — never for a runtime this host cannot run |
+| `SILENT` | the child completed without producing any text, on a task that declared an `output` | yes |
+| `CASCADE` | the task never ran: a dependency failed, or the run was aborted | no |
+| `LOOP` | the task used up its attempts | no — this is the budget speaking |
+
+`SILENT` only applies when the task promised an artifact. A task whose point is a side effect — write a file, post a comment — legitimately says nothing, and calling that a failure would fail correct runs.
+
+harness_framework's `PARTIAL`, `CONTRADICTION`, and `CONTEXT` are **not** ported: a fan-out, a second output to compare, and a context-window gate do not exist here, so those names would be guesses. The retry policy reads `retryable` from the envelope rather than parsing messages, so a classification mistake is a policy bug, not a wording bug.
+
+### Resume finishes the run, as a new run
+
+A run that stopped with unfinished tasks — `failed`, `aborted`, or `interrupted` by a restart — is closed; its terminal record is final. So `resume` starts a **new run** pinned to the same version and parameters, adopts every `done` task's recorded output verbatim, and dispatches only the rest:
+
+```sh
+pipeline_run { "action": "get", "run_id": "run-abc123" }      # failed: "draft" failed, "research" done
+pipeline_run { "action": "resume", "run_id": "run-abc123" }   # new run, adopted "research"
+```
+
+The checkpoint is the task boundary, not a cursor inside a task: the only state that crosses a run boundary without changing what a task means is the output it published. Adopted tasks are recorded `done` with `restored: true`, so a reader can tell carried work from fresh work, and the new run names its predecessor in `resumedFrom`.
+
+The resumed outputs come from the owning Session's projection — the untruncated record. The catalog's 8 000-character clamp is for display and is never a resume source. A resume is refused for: a run still live in this process; a `succeeded` run (that is `start`); a different `params` or version (a changed input would silently invalidate the adopted outputs); a template that was archived meanwhile; and tasks outside the projection's window. **Nothing resumes automatically** — a restart still closes a `running` row as `aborted`, and whether to spend the money again is yours.
+
 Set these on the `pipeline` row in `cordis.yml`. Providers named in a template must be registered on the host, otherwise `startRun` fails with `PIPELINE_PROVIDER_UNAVAILABLE` before any task starts. `defaultProvider` names that registered Session provider: `spawn` is the plain new-Session backend, while ACP-backed providers launch an external agent (Codex, Claude Code) and exchange text. Naming `model` on a provider without model support fails with `PIPELINE_CAPABILITY_UNAVAILABLE`.
 
 ## Tools
@@ -170,7 +227,7 @@ The catalog is manageable without leaving the conversation:
 - **`archive` retires a template instead of deleting it.** A recorded run names its template, so a removed row would leave that reference dangling; archiving keeps every version and every run readable, hides the template from `list` by default, and refuses both new runs and new versions until it is restored. It needs the same blocking confirmation a create does. `unarchive` restores it and asks nobody, because restoring access is never the risky direction.
 - **`update` changes metadata only** — name and description, keeping the id so every run stays linked. An empty `description` clears the field. The task graph is immutable per version: changing it is not an update but a new version, which is exactly the append path. A template the model would otherwise silently rename or retire is never touched without that review.
 
-`pipeline_run` — `start` / `get` / `list` / `abort`. `start` returns immediately with the run id; tasks keep running in the background, so the model polls `get` until the status is `succeeded`, `failed`, `aborted`, or `interrupted`. A task's `output` and `error` appear in the same result.
+`pipeline_run` — `start` / `get` / `list` / `resume` / `abort` / `delete`. `start` returns immediately with the run id; tasks keep running in the background, so the model polls `get` until the status is `succeeded`, `failed`, `aborted`, or `interrupted`. A task's `output` and `error` appear in the same result, along with its `attempts` and its `failure` envelope. `resume` continues a terminal run as a new one (see below).
 
 Each task prompt is JSON shaped like harness_framework's:
 
@@ -178,11 +235,11 @@ Each task prompt is JSON shaped like harness_framework's:
 { "do": "...", "input": { "params": { }, "upstream": { "<taskId>": "<output>" } }, "output": "..." }
 ```
 
-A task may carry its own runtime configuration — `agent`, `model`, `reasoning_effort`, `max_tokens`, `agent_preset` — and a create may carry a `defaults` object with the same fields minus `agent`. Every field is optional; see [how a task resolves its configuration](#how-a-task-resolves-its-configuration) for what an omitted field falls back to. Because each task runs in its own Session, two nodes of one template can run on two different models.
+A task may carry its own runtime configuration — `agent`, `model`, `reasoning_effort`, `max_tokens`, `agent_preset`, and `retry` — and a create may carry a `defaults` object with the same fields minus `agent`. Every field is optional; see [how a task resolves its configuration](#how-a-task-resolves-its-configuration) for what an omitted field falls back to. Because each task runs in its own Session, two nodes of one template can run on two different models.
 
 ## State
 
-Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`, format v3, reading v1 and v2 rows), persisted as `$DSH_HOME/storages/dsh_pipeline_templates.json`, so they survive Sessions and are shared by every Session on the host. v3 adds the lifecycle fields (`archived`, `updatedAt`), both optional, so an older row reads unchanged. Deleting that file clears every template — including archived ones, which is the one operation archiving cannot undo.
+Templates live in the `dsh_pipeline_templates` storage domain (`ctx.storageDomain`, format v4, reading v1–v3 rows), persisted as `$DSH_HOME/storages/dsh_pipeline_templates.json`, so they survive Sessions and are shared by every Session on the host. v3 added the lifecycle fields (`archived`, `updatedAt`) and v4 the optional `retry` policy on tasks and defaults, so an older row reads unchanged. Deleting that file clears every template — including archived ones, which is the one operation archiving cannot undo.
 
 A run records its **resolved per-task configuration** in its own `plugin:dsh-pipeline/run` record, so the run stays reproducible from its own log even after the template gains a newer version with different routing.
 
@@ -209,6 +266,7 @@ The **Config** tab is the answer to "what is this pipeline actually configured t
 
 - the version as a **copyable JSON document** — the same shape `pipeline_template` accepts, so it can be edited and appended as a new version;
 - an **effective per-node table**: for every node, each runtime field's resolved value and a tag naming the layer that supplied it (`plugin default`, `template`, `task`);
+- a **retry section**: each node's effective attempt budget and wait, the layer it came from, and the host's ceiling beside it, so a shortened policy is visible rather than surprising;
 - the **resolution order** spelled out, so the cascade is not folklore.
 
 The page recomputes the resolution client-side, so it works for a version that has never run; a run's own stored configuration is read from the catalog for the run detail.
@@ -221,13 +279,13 @@ Clicking a run opens it:
 
 - status, progress, elapsed time, session id;
 - the **run DAG**, each node coloured and glyph-marked by its live state;
-- a task table with each task's **runtime** (the provider and the model, preset, and knobs it actually started with), its dependencies, error, and recorded output behind a disclosure;
-- a **task detail** for any node you select on the graph: its status, duration and start time, the child Session that ran it (clickable), the runtime it started with, the instruction and expected output from the template version, its dependencies as links to the sibling tasks, and its recorded output or error;
+- a task table with each task's **runtime** (the provider and the model, preset, and knobs it actually started with), its dependencies, error, and recorded output behind a disclosure; a task that took more than one attempt, or that a resumed run carried over, says so beside its status;
+- a **task detail** for any node you select on the graph: its status, attempts, duration and start time, the child Session that ran it (clickable), the runtime it started with, the instruction and expected output from the template version, its dependencies as links to the sibling tasks, and its recorded output or error. A failed task also shows its failure kind, whether it was retryable, and what caused it — the underlying task when it is a `CASCADE`, the last attempt when it is a `LOOP`;
 - the run's `params` as JSON.
 
 The runtime column reads the resolution the run recorded with itself, so it stays truthful after the template gains a version with different routing. A row recorded before resolutions existed falls back to the fields the catalog kept, and shows `—` where nothing was recorded rather than inventing a value. The task detail follows the same rule: a field the catalog never recorded reads as unset, and an instruction is reported unavailable when the template it came from has been deleted.
 
-A run links back to the template it came from — the template name in the list and an action on the run detail — and the template links forward to each of its runs, so the catalog is walkable in both directions.
+A run links back to the template it came from — the template name in the list and an action on the run detail — and the template links forward to each of its runs, so the catalog is walkable in both directions. A run started by a resume also links back to the run it continued.
 
 ### The DAG
 
@@ -292,11 +350,11 @@ dsh-pipeline is a port of harness_framework, but **only the scheduling core was 
 | **Human approval before a durable write** | ✅ dialogs | ✅ blocking review card; absence of a channel is a refusal |
 | **Version diff between template versions** | ✅ | ❌ all versions viewable, but not diffed |
 | **Task-scoped detail page (attempts, events, artifacts)** | ✅ | ❌ one DAG + one table per run |
-| Retry / Attempts | ✅ Watchdog | ❌ one shot, no retry |
-| Failure taxonomy | ✅ six kinds | ❌ a single error string |
+| Retry / Attempts | ✅ Watchdog | ✅ opt-in `retry` per task or on `defaults`; a fresh child Session per attempt; host ceiling |
+| Failure taxonomy | ✅ six kinds | ⚠️ four observable kinds: `HARD`, `SILENT`, `CASCADE`, `LOOP` (no `PARTIAL`/`CONTRADICTION`/`CONTEXT` — nothing here can observe them) |
 | Recovery policy (PRIMARY/NARROWED/DEGRADED/HUMAN) | ✅ | ❌ |
 | Budgets and circuit breakers | ✅ tokens/cost/tool calls/wall clock | ❌ per-task timeout only |
-| Checkpoint / resume | ✅ versioned checkpoints | ❌ a restart leaves `interrupted`, never resumes |
+| Checkpoint / resume | ✅ versioned checkpoints | ⚠️ `pipeline_run` `resume` finishes a terminal run as a new run over its `done` tasks; a restart still leaves `interrupted` until someone resumes it |
 | Pause / resume | ✅ control API | ❌ abort only |
 | Evaluator / review loop | ✅ | ❌ |
 | Completion contract / artifact checks | ✅ required_artifacts/gates | ❌ `output` is a hint, never verified |
@@ -306,7 +364,7 @@ dsh-pipeline is a port of harness_framework, but **only the scheduling core was 
 | Workspace isolation | ✅ worktree / controlled copy | ❌ uses the caller's cwd |
 | fan-in | ⚠️ limited | ❌ |
 
-In one sentence: **a working DAG executor, not a full orchestration control plane.** What is missing is the reliability layer (retry / resume / budgets) and the collaboration layer (review / proposals / change sets). To close the gap, do retry first, then checkpoint resume, then the failure taxonomy, then budgets — the state model of the first three decides everything after them.
+In one sentence: **a working DAG executor with the reliability core in place, not a full orchestration control plane.** Retry, resume, and a failure taxonomy now share one state model — a task owns attempts, each attempt owns a classified envelope, and a resume adopts finished outputs into a new run. What is still missing is budgets and circuit breakers, and the collaboration layer (proposals / change sets / evaluator loops).
 
 ## The host catalog
 
@@ -321,9 +379,9 @@ Both stores live under `$DSH_HOME/storages/`:
 
 Nothing prunes it: a row is how its Sessions stay findable, so removing one is always an explicit act.
 
-The catalog is derived, not the source of truth**: a run's full detail stays in the owning Session's log, while the catalog holds identity, status, the recorded graph (each task's `depends_on`, provider), and each task's output or error, clamped to 8 000 characters per task. So:
+The catalog is derived, not the source of truth**: a run's full detail stays in the owning Session's log, while the catalog holds identity, status, the recorded graph (each task's `depends_on`, provider), each task's attempt count and every attempt's child Session, its classified `failure`, whether its output was `restored`, the run's `resumedFrom`, and each task's output or error, clamped to 8 000 characters per task. So:
 
-- Deleting `dsh_pipeline_runs.json` loses the catalog but no run's real record; the Session log still holds it.
+- Deleting `dsh_pipeline_runs.json` loses the catalog but no run's real record; the Session log still holds it — and a **resume reads the Session log**, never the catalog's clamped copy.
 - On startup, rows a previous process left `running` are marked `aborted` with their unfinished tasks `skipped`, because no scheduler in this process can take them over.
 - The catalog keeps every run until one is deleted; `pipeline_run` with `action: "delete"` (or the page) removes a run and **archives** its container and task Sessions, so they leave the session list while their records stay readable. Archiving is DSH's own mechanism: records are never destroyed, and an archived Session can be unarchived from the app.
 - Each task's text is clamped on write, so one runaway output cannot grow the catalog without limit.
@@ -338,7 +396,8 @@ All three were found by measurement; keep them when changing this code:
 
 ## Known limitations
 
-- No retry, approval, output validation, failure rollback, pause/resume, or fan-in modes. A failed task skips its transitive dependents; that is the whole failure policy. See the capability comparison above for the full gap against harness_framework.
+- No approval, output validation, failure rollback, pause/resume, budgets, or fan-in modes. Retry is opt-in and bounded: without an authored `retry` policy a task is tried once, and a task that uses up its attempts skips its transitive dependents. See the capability comparison above for the full gap against harness_framework.
+- A retried attempt starts a **fresh child Session**, so it cannot build on what the failed attempt did. A node that must recover work in place has to be split into two tasks.
 - Tasks execute as child Sessions of the calling agent's root, with `delivery: 'caller'`: no completion notification reaches the model, so progress is poll-only.
 - - An archived template is out of the working set: `pipeline_run` `start` and `pipeline_template` `create` both fail with `PIPELINE_TEMPLATE_ARCHIVED` until it is unarchived. Runs recorded before the archive keep their history and stay readable.
 - A run that was still `running` when the process stopped reads back as `interrupted` from the tools. It never resumes; `abort` closes it by recording the remaining tasks as skipped and the run as `aborted`. The Session panel reads the projection, which carries no liveness, so such a run keeps showing as running there until `abort` records the terminal state.

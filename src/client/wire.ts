@@ -13,6 +13,19 @@ export type TaskStatus = 'pending' | 'in_progress' | 'done' | 'failed' | 'skippe
 /** Run state carried by the projection; the view-only `interrupted` never crosses the wire. */
 export type RunStatus = 'running' | 'succeeded' | 'failed' | 'aborted'
 
+/** The classified envelope behind one failed attempt, as the Host records it. */
+export interface FailureView {
+  kind: 'HARD' | 'SILENT' | 'CASCADE' | 'LOOP'
+  severity: 'LOW' | 'MEDIUM' | 'HIGH'
+  retryable: boolean
+  message: string
+  /** Which attempt failed, 1-based; 0 for a skip. */
+  attempt: number
+  observedAt: number
+  /** The task id whose failure caused this one, on `CASCADE` and `LOOP`. */
+  causedBy?: string[]
+}
+
 /** One task of a projected run. */
 export interface TaskView {
   id: string
@@ -32,6 +45,12 @@ export interface TaskView {
   error?: string
   startedAt?: number
   endedAt?: number
+  /** Attempts used so far, this one included. */
+  attempts?: number
+  /** The latest failed attempt's classified envelope. */
+  failure?: FailureView
+  /** Set when a resumed run adopted this task's output instead of running it. */
+  restored?: boolean
 }
 
 /** One projected run. */
@@ -42,6 +61,8 @@ export interface RunView {
   status: RunStatus
   startedAt: number
   endedAt?: number
+  /** The earlier run this one continues, when it was started by resume. */
+  resumedFrom?: string
   tasks: TaskView[]
 }
 
@@ -68,6 +89,15 @@ export interface TaskDefinitionView {
   agentPreset?: string
   /** Expected artifact, passed to the child as guidance. */
   output?: string
+  /** Retry policy for this task; overrides the version's shared policy. */
+  retry?: RetryPolicyView
+}
+
+/** A retry policy, as the browser reads it. */
+export interface RetryPolicyView {
+  maxAttempts?: number
+  backoffMs?: number
+  maxBackoffMs?: number
 }
 
 /** A template version's shared runtime defaults, as the browser reads them. */
@@ -77,6 +107,8 @@ export interface TaskDefaultsView {
   reasoningEffort?: string
   maxTokens?: number
   agentPreset?: string
+  /** Retry policy every task without its own inherits. */
+  retry?: RetryPolicyView
 }
 
 /** One immutable template version. */
@@ -126,6 +158,14 @@ export interface IndexedTaskView {
   startedAt?: number
   /** Epoch milliseconds the task reached a terminal state. */
   endedAt?: number
+  /** Attempts used so far, this one included; absent for rows written before v6. */
+  attempts?: number
+  /** The child Session of every attempt, oldest first. */
+  attemptSessions?: string[]
+  /** The latest failed attempt's classified envelope. */
+  failure?: FailureView
+  /** Set when a resumed run adopted this task's output instead of executing it. */
+  restored?: boolean
 }
 
 /** One run of the host-wide catalog. */
@@ -143,6 +183,8 @@ export interface IndexedRunView {
   config?: Record<string, TaskConfigView>
   /** The Session parenting every task, for a run of more than one task. */
   containerSessionId?: string
+  /** The terminal run this one continues; absent unless it was started by resume. */
+  resumedFrom?: string
   tasks: IndexedTaskView[]
 }
 
@@ -151,7 +193,13 @@ export interface TemplateDetailView {
   template: TemplateSummaryView
   runs: IndexedRunView[]
   /** The plugin's own defaults: the bottom layer of the configuration cascade. */
-  defaults: { defaultProvider: string }
+  defaults: {
+    defaultProvider: string
+    /** The host's ceiling on a template's retry policy. */
+    maxTaskAttempts: number
+    /** The host's cap on a single backoff, in milliseconds. */
+    maxRetryBackoffMs: number
+  }
 }
 
 /** One run detail payload: the run the catalog recorded. */
@@ -181,6 +229,8 @@ export interface StagedPreviewView {
 
 const TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'in_progress', 'done', 'failed', 'skipped'])
 const RUN_STATUSES: ReadonlySet<string> = new Set(['running', 'succeeded', 'failed', 'aborted'])
+const FAILURE_KINDS: ReadonlySet<string> = new Set(['HARD', 'SILENT', 'CASCADE', 'LOOP'])
+const FAILURE_SEVERITIES: ReadonlySet<string> = new Set(['LOW', 'MEDIUM', 'HIGH'])
 
 /**
  * Read the projection value delivered by `useProjection('pipeline')`.
@@ -207,6 +257,7 @@ function readRun(value: unknown): RunView | undefined {
   if (runId === undefined || templateId === undefined || templateVersion === undefined
     || status === undefined || startedAt === undefined || !RUN_STATUSES.has(status)) return undefined
   const endedAt = count(value.endedAt)
+  const resumedFrom = text(value.resumedFrom)
   const tasks: TaskView[] = []
   if (Array.isArray(value.tasks)) {
     for (const item of value.tasks) {
@@ -221,7 +272,35 @@ function readRun(value: unknown): RunView | undefined {
     status: status as RunStatus,
     startedAt,
     ...endedAt === undefined ? {} : { endedAt },
+    ...resumedFrom === undefined ? {} : { resumedFrom },
     tasks,
+  }
+}
+
+/**
+ * Narrow one classified failure envelope.
+ * @param value - the raw `failure` object.
+ * @returns the envelope, or `undefined` when it is not one the Host could have written.
+ */
+function readFailure(value: unknown): FailureView | undefined {
+  if (!isRecord(value)) return undefined
+  const kind = text(value.kind)
+  const severity = text(value.severity)
+  const message = text(value.message)
+  const attempt = count(value.attempt)
+  const observedAt = count(value.observedAt)
+  if (kind === undefined || !FAILURE_KINDS.has(kind)) return undefined
+  if (severity === undefined || !FAILURE_SEVERITIES.has(severity)) return undefined
+  if (message === undefined || attempt === undefined || observedAt === undefined) return undefined
+  const causedBy = strings(value.causedBy)
+  return {
+    kind: kind as FailureView['kind'],
+    severity: severity as FailureView['severity'],
+    retryable: value.retryable === true,
+    message,
+    attempt,
+    observedAt,
+    ...causedBy.length === 0 ? {} : { causedBy },
   }
 }
 
@@ -237,6 +316,8 @@ function readTask(value: unknown): TaskView | undefined {
   const error = text(value.error)
   const startedAt = count(value.startedAt)
   const endedAt = count(value.endedAt)
+  const attempts = count(value.attempts)
+  const failure = readFailure(value.failure)
   return {
     id,
     status: status as TaskStatus,
@@ -248,6 +329,9 @@ function readTask(value: unknown): TaskView | undefined {
     ...error === undefined ? {} : { error },
     ...startedAt === undefined ? {} : { startedAt },
     ...endedAt === undefined ? {} : { endedAt },
+    ...attempts === undefined ? {} : { attempts },
+    ...failure === undefined ? {} : { failure },
+    ...value.restored === true ? { restored: true } : {},
   }
 }
 
@@ -270,6 +354,9 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
   const childSessionId = text(value.childSessionId)
   const startedAt = count(value.startedAt)
   const endedAt = count(value.endedAt)
+  const attempts = count(value.attempts)
+  const attemptSessions = strings(value.attemptSessions)
+  const failure = readFailure(value.failure)
   return {
     id,
     status: status as TaskStatus,
@@ -283,6 +370,10 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
     ...childSessionId === undefined ? {} : { childSessionId },
     ...startedAt === undefined ? {} : { startedAt },
     ...endedAt === undefined ? {} : { endedAt },
+    ...attempts === undefined ? {} : { attempts },
+    ...attemptSessions.length === 0 ? {} : { attemptSessions },
+    ...failure === undefined ? {} : { failure },
+    ...value.restored === true ? { restored: true } : {},
   }
 }
 
@@ -312,6 +403,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
   const endedAt = count(value.endedAt)
   const config = readTaskConfigMap(value.config)
   const containerSessionId = text(value.containerSessionId)
+  const resumedFrom = text(value.resumedFrom)
   return {
     runId,
     sessionId,
@@ -324,6 +416,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
     ...value.params === undefined ? {} : { params: value.params },
     ...config === undefined ? {} : { config },
     ...containerSessionId === undefined ? {} : { containerSessionId },
+    ...resumedFrom === undefined ? {} : { resumedFrom },
     tasks,
   }
 }
@@ -391,6 +484,7 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
     const maxTokens = count(entry.maxTokens)
     const agentPreset = text(entry.agentPreset)
     const output = text(entry.output)
+    const retry = readRetryPolicy(entry.retry)
     tasks.push({
       id,
       do: task,
@@ -401,6 +495,7 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
       ...maxTokens === undefined ? {} : { maxTokens },
       ...agentPreset === undefined ? {} : { agentPreset },
       ...output === undefined ? {} : { output },
+      ...retry === undefined ? {} : { retry },
     })
   }
   if (tasks.length === 0) return undefined
@@ -426,14 +521,34 @@ function readDefaults(value: unknown): TaskDefaultsView | undefined {
   const reasoningEffort = text(value.reasoningEffort)
   const maxTokens = count(value.maxTokens)
   const agentPreset = text(value.agentPreset)
+  const retry = readRetryPolicy(value.retry)
   if (provider === undefined && model === undefined && reasoningEffort === undefined
-    && maxTokens === undefined && agentPreset === undefined) return undefined
+    && maxTokens === undefined && agentPreset === undefined && retry === undefined) return undefined
   return {
     ...provider === undefined ? {} : { provider },
     ...model === undefined ? {} : { model },
     ...reasoningEffort === undefined ? {} : { reasoningEffort },
     ...maxTokens === undefined ? {} : { maxTokens },
     ...agentPreset === undefined ? {} : { agentPreset },
+    ...retry === undefined ? {} : { retry },
+  }
+}
+
+/**
+ * Narrow one retry policy.
+ * @param value - the raw `retry` object.
+ * @returns the policy with only usable fields, or `undefined` when it sets none.
+ */
+function readRetryPolicy(value: unknown): RetryPolicyView | undefined {
+  if (!isRecord(value)) return undefined
+  const maxAttempts = count(value.maxAttempts)
+  const backoffMs = count(value.backoffMs)
+  const maxBackoffMs = count(value.maxBackoffMs)
+  if (maxAttempts === undefined && backoffMs === undefined && maxBackoffMs === undefined) return undefined
+  return {
+    ...maxAttempts === undefined ? {} : { maxAttempts },
+    ...backoffMs === undefined ? {} : { backoffMs },
+    ...maxBackoffMs === undefined ? {} : { maxBackoffMs },
   }
 }
 
@@ -494,13 +609,21 @@ export function readTemplateDetail(value: unknown): TemplateDetailView | undefin
     const run = readIndexedRun(entry)
     if (run !== undefined) runs.push(run)
   }
-  const defaultProvider = isRecord(value.defaults) ? text(value.defaults.defaultProvider) : undefined
+  const defaults = isRecord(value.defaults) ? value.defaults : {}
+  const defaultProvider = text(defaults['defaultProvider'])
+  const maxTaskAttempts = count(defaults['maxTaskAttempts'])
+  const maxRetryBackoffMs = count(defaults['maxRetryBackoffMs'])
   return {
     template,
     runs,
     // A Host that speaks an older payload cannot name its default; `spawn` is the
-    // plugin's own documented default, so the view stays useful either way.
-    defaults: { defaultProvider: defaultProvider ?? 'spawn' },
+    // plugin's own documented default, so the view stays useful either way. The
+    // retry ceiling falls back to the plugin's schema defaults (5 attempts, 30s).
+    defaults: {
+      defaultProvider: defaultProvider ?? 'spawn',
+      maxTaskAttempts: maxTaskAttempts ?? 5,
+      maxRetryBackoffMs: maxRetryBackoffMs ?? 30_000,
+    },
   }
 }
 

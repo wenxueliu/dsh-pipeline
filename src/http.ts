@@ -47,7 +47,13 @@ export interface TemplateDetailPayload {
   /** Runs of this template, newest first. */
   runs: RunIndexRecord[]
   /** The plugin's own defaults, so the page can resolve a task with no override. */
-  defaults: { defaultProvider: string }
+  defaults: {
+    defaultProvider: string
+    /** The host's ceiling on a template's retry policy. */
+    maxTaskAttempts: number
+    /** The host's cap on a single backoff, in milliseconds. */
+    maxRetryBackoffMs: number
+  }
 }
 
 /** Everything one run detail view needs. */
@@ -156,8 +162,13 @@ export async function handleCatalogRequest(pipelines: PipelineService, request: 
     return json({
       template,
       runs: pipelines.listIndexedRuns(DEFAULT_RUN_PAGE).filter(run => run.templateId === id),
-      // The effective-config view needs the bottom layer of the cascade.
-      defaults: { defaultProvider: pipelines.runtimeDefaults().defaultProvider },
+      // The effective-config view needs the bottom layer of the cascade, and the
+      // retry ceiling, which is the operator's rather than the template's.
+      defaults: {
+        defaultProvider: pipelines.runtimeDefaults().defaultProvider,
+        maxTaskAttempts: pipelines.runtimeDefaults().maxTaskAttempts,
+        maxRetryBackoffMs: pipelines.runtimeDefaults().maxRetryBackoffMs,
+      },
     } satisfies TemplateDetailPayload)
   }
 

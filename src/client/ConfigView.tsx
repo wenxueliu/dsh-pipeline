@@ -23,6 +23,10 @@ export interface ConfigViewProps {
   version: TemplateVersionView | undefined
   /** The plugin default provider, as reported by the Host. */
   defaultProvider: string
+  /** The host's ceiling on a template's retry policy. */
+  maxTaskAttempts: number
+  /** The host's cap on a single backoff, in milliseconds. */
+  maxRetryBackoffMs: number
 }
 
 /** Where one resolved value came from. */
@@ -83,6 +87,47 @@ export function resolveNode(
   }
 }
 
+/** The fields a retry policy carries. */
+const RETRY_FIELDS = ['maxAttempts', 'backoffMs', 'maxBackoffMs'] as const
+/** One retry field. */
+type RetryField = typeof RETRY_FIELDS[number]
+
+/** A resolved retry field and the layer that supplied it. */
+interface ResolvedRetryField {
+  value: number
+  layer: 'task' | 'template'
+}
+
+/**
+ * Resolve one node's retry policy against the version's defaults.
+ *
+ * Mirrors the Host's resolver but stops at the authored layers: the host's
+ * ceiling is shown separately, because it is the operator's decision rather than
+ * the template's. `null` means the node is tried once.
+ * @param task - the version's task.
+ * @param defaults - the version's defaults.
+ * @returns the resolved fields, empty when nothing authored a retry.
+ */
+export function resolveNodeRetry(
+  task: TemplateVersionView['tasks'][number],
+  defaults: TemplateVersionView['defaults'],
+): Partial<Record<RetryField, ResolvedRetryField>> {
+  const fromTask = task.retry
+  const fromTemplate = defaults?.retry
+  const pick = (field: RetryField): ResolvedRetryField | undefined => {
+    const taskValue = fromTask?.[field]
+    if (taskValue !== undefined) return { value: taskValue, layer: 'task' }
+    const templateValue = fromTemplate?.[field]
+    return templateValue === undefined ? undefined : { value: templateValue, layer: 'template' }
+  }
+  const resolved: Partial<Record<RetryField, ResolvedRetryField>> = {}
+  for (const field of RETRY_FIELDS) {
+    const entry = pick(field)
+    if (entry !== undefined) resolved[field] = entry
+  }
+  return resolved
+}
+
 /**
  * Keep one optional entry, so an unset field stays absent from the record.
  * @param field - the field name.
@@ -98,7 +143,7 @@ function collapse(field: Field, resolved: ResolvedField | undefined): Partial<Re
  * @param props - the template, the selected version, and the plugin default.
  * @returns the raw JSON and the resolved per-node table.
  */
-export function ConfigView({ t, template, version, defaultProvider }: ConfigViewProps) {
+export function ConfigView({ t, template, version, defaultProvider, maxTaskAttempts, maxRetryBackoffMs }: ConfigViewProps) {
   const [copied, setCopied] = useState(false)
   const raw = useMemo(() => JSON.stringify(configDocument(template, version), null, 2), [template, version])
   const nodes = version?.tasks.map(task => ({
@@ -173,9 +218,37 @@ export function ConfigView({ t, template, version, defaultProvider }: ConfigView
 
       <section className="dsh-pipeline-section">
         <header className="dsh-pipeline-sectionHead">
+          <h2 className="dsh-pipeline-sectionTitle">{t('config.retryTitle')}</h2>
+          <p className="dsh-pipeline-sectionHint">{t('config.retryHint')}</p>
+        </header>
+        <ul className="dsh-pipeline-configLayers dsh-pipeline-retryList">
+          {nodes.map(({ task }) => {
+            const retry = resolveNodeRetry(task, version?.defaults)
+            const attempts = retry.maxAttempts
+            const backoff = retry.backoffMs
+            return (
+              <li key={task.id} className="dsh-pipeline-mono">
+                {task.id}: {attempts === undefined
+                  ? t('config.retryNone')
+                  : fill(t('config.retrySummary'), {
+                    n: attempts.value,
+                    backoff: `${String(backoff?.value ?? 0)}ms`,
+                  })}
+                {attempts === undefined ? null : <span className="dsh-pipeline-configLayer"> {fill(t('config.retryLayer'), { layer: t(`config.layer.${attempts.layer}`) })}</span>}
+              </li>
+            )
+          })}
+        </ul>
+        <p className="dsh-pipeline-pageFoot">
+          {fill(t('config.retryCeiling'), { n: maxTaskAttempts, backoff: `${String(maxRetryBackoffMs)}ms` })}
+        </p>
+      </section>
+
+      <section className="dsh-pipeline-section">
+        <header className="dsh-pipeline-sectionHead">
           <h2 className="dsh-pipeline-sectionTitle">{t('config.layersTitle')}</h2>
         </header>
-        <ol className="dsh-pipeline-configLayers">
+        <ol className="dsh-pipeline-configLayers dsh-pipeline-layerList">
           <li>{fill(t('config.layerOrder.plugin'), { provider: defaultProvider })}</li>
           <li>{t('config.layerOrder.template')}</li>
           <li>{t('config.layerOrder.task')}</li>

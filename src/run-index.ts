@@ -31,6 +31,18 @@ export const indexedTaskConfigSchema = z.object({
   agentPreset: z.string().min(1).optional(),
 }).strict()
 
+/** One task's classified failure, as the catalog carries it. */
+export const indexedFailureSchema = z.object({
+  kind: z.enum(['HARD', 'SILENT', 'CASCADE', 'LOOP']),
+  severity: z.enum(['LOW', 'MEDIUM', 'HIGH']),
+  retryable: z.boolean(),
+  message: z.string(),
+  attempt: z.number().int().nonnegative(),
+  observedAt: z.number(),
+  evidence: z.record(z.string(), z.string()).optional(),
+  causedBy: z.array(z.string().min(1)).optional(),
+}).strict()
+
 /** One task as the catalog carries it: identity, state, edges, and bounded text. */
 export const indexedTaskSchema = z.object({
   id: z.string().min(1),
@@ -52,6 +64,17 @@ export const indexedTaskSchema = z.object({
   startedAt: z.number().optional(),
   /** Epoch milliseconds the task reached a terminal state. */
   endedAt: z.number().optional(),
+  /** Attempts used so far, this one included; absent in rows written before v6. */
+  attempts: z.number().int().positive().optional(),
+  /**
+   * Child Session of every attempt, in order. A retried task's earlier Sessions
+   * still exist and must stay findable (and deletable).
+   */
+  attemptSessions: z.array(z.string().min(1)).optional(),
+  /** The latest failed attempt's classified envelope; absent in rows written before v6. */
+  failure: indexedFailureSchema.optional(),
+  /** Set when a resumed run adopted this task's output instead of executing it. */
+  restored: z.boolean().optional(),
 }).strict()
 
 /** One run as the catalog carries it. */
@@ -74,6 +97,8 @@ export const runIndexSchema = z.object({
    * Session directly, and for rows written before containers existed.
    */
   containerSessionId: z.string().min(1).optional(),
+  /** The terminal run this one continues; absent unless it was started by resume. */
+  resumedFrom: z.string().min(1).optional(),
   tasks: z.array(indexedTaskSchema),
 }).strict()
 
@@ -85,10 +110,11 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 5,
+  version: 6,
   // v1 rows lack the graph fields, v2 the resolved config, v3 per-task timing,
-  // and v4 the container session; the schema declares all of them optional.
-  compatibleVersions: [1, 2, 3, 4],
+  // v4 the container session, and v5 the attempt and failure records; the schema
+  // declares all of them optional.
+  compatibleVersions: [1, 2, 3, 4, 5],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
@@ -106,6 +132,12 @@ export interface IndexTaskChange {
   readonly error?: string | undefined
   readonly output?: string | undefined
   readonly childSessionId?: string | undefined
+  /** 1-based attempt this change belongs to. */
+  readonly attempt?: number | undefined
+  /** The classified envelope behind a failure. */
+  readonly failure?: RunIndexRecord['tasks'][number]['failure'] | undefined
+  /** Set when a resumed run adopted the output instead of running the task. */
+  readonly restored?: boolean | undefined
   /** When the transition happened, used to derive a task's start and end. */
   readonly at: number
 }
@@ -139,16 +171,36 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
       // scheduler, so a task's span is whatever its own records say.
       const startedAt = task.startedAt ?? (change.status === 'in_progress' ? change.at : undefined)
       const settled = change.status === 'done' || change.status === 'failed' || change.status === 'skipped'
-      const endedAt = settled ? change.at : task.endedAt
-      return {
+      // A new attempt reopens a task that a failed attempt had settled: its end
+      // time and its error belong to the attempt that failed, and keeping them
+      // would draw a running task as if it had already finished.
+      const reopened = change.status === 'in_progress' && (change.attempt ?? 0) > 1
+      const endedAt = settled ? change.at : reopened ? undefined : task.endedAt
+      const attempts = change.attempt ?? task.attempts
+      const sessions = change.childSessionId === undefined
+        ? task.attemptSessions
+        : [...(task.attemptSessions ?? []), change.childSessionId]
+      const next: IndexedTask = {
         ...task,
         status: change.status,
         ...output === undefined ? {} : { output },
-        ...change.error === undefined ? {} : { error: change.error },
+        ...change.error === undefined || reopened ? {} : { error: change.error },
         ...change.childSessionId === undefined ? {} : { childSessionId: change.childSessionId },
         ...startedAt === undefined ? {} : { startedAt },
-        ...endedAt === undefined ? {} : { endedAt },
+        ...attempts === undefined ? {} : { attempts },
+        ...sessions === undefined || sessions.length === 0 ? {} : { attemptSessions: sessions },
+        ...change.failure === undefined ? {} : { failure: change.failure },
+        ...change.restored === undefined ? {} : { restored: change.restored },
       }
+      // `exactOptionalPropertyTypes` forbids writing `endedAt: undefined`, so a
+      // cleared end is removed rather than blanked.
+      if (endedAt === undefined) {
+        delete next.endedAt
+        delete next.error
+      } else {
+        next.endedAt = endedAt
+      }
+      return next
     }),
   }
 }

@@ -184,7 +184,7 @@ describe('TemplatesView', () => {
 
   it('opens a template detail with its DAG and task table', async () => {
     catalog.fetchTemplates.mockResolvedValue(templates)
-    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run], defaults: { defaultProvider: 'spawn' } })
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run], defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 } })
     const container = await mount(
       <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
     )
@@ -292,7 +292,7 @@ describe('RunsView', () => {
 describe('localized copy', () => {
   it('renders no unfilled placeholder anywhere on the page', async () => {
     catalog.fetchTemplates.mockResolvedValue(templates)
-    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run], defaults: { defaultProvider: 'spawn' } })
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0], runs: [run], defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 } })
     catalog.fetchRuns.mockResolvedValue([run])
     catalog.fetchRunDetail.mockResolvedValue({ run, template: templates[0] })
 
@@ -343,7 +343,7 @@ describe('template configuration view', () => {
     catalog.fetchTemplateDetail.mockResolvedValue({
       template,
       runs: [],
-      defaults: { defaultProvider },
+      defaults: { defaultProvider, maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
     })
     const container = await mount(
       <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
@@ -397,7 +397,7 @@ describe('template configuration view', () => {
 
   it('shows the plugin default as the bottom layer', async () => {
     const container = await openConfig(configured, 'codex')
-    const layers = [...container.querySelectorAll('.dsh-pipeline-configLayers li')]
+    const layers = [...container.querySelectorAll('.dsh-pipeline-layerList li')]
       .map(li => li.textContent ?? '')
     expect(layers[0]).toContain('codex')
     expect(layers).toHaveLength(4)
@@ -521,7 +521,7 @@ describe('version diff', () => {
     catalog.fetchTemplateDetail.mockResolvedValue({
       template,
       runs: [],
-      defaults: { defaultProvider: 'spawn' },
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
     })
     const container = await mount(
       <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
@@ -630,7 +630,7 @@ describe('task detail', () => {
     catalog.fetchTemplateDetail.mockResolvedValue({
       template,
       runs: [],
-      defaults: { defaultProvider: 'spawn' },
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
     })
     const container = await mount(
       <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId={row.runId} />,
@@ -691,7 +691,7 @@ describe('task detail', () => {
     const openSession = vi.fn()
     catalog.fetchRuns.mockResolvedValue([detailed])
     catalog.fetchRunDetail.mockResolvedValue({ run: detailed })
-    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0] as TemplateSummaryView, runs: [], defaults: { defaultProvider: 'spawn' } })
+    catalog.fetchTemplateDetail.mockResolvedValue({ template: templates[0] as TemplateSummaryView, runs: [], defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 } })
     const container = await mount(
       <RunsView t={t} locale="en" openSession={openSession} openTemplate={() => undefined} initialRunId={detailed.runId} />,
     )
@@ -731,6 +731,217 @@ describe('task detail', () => {
 
   it('renders no unfilled placeholder', async () => {
     const container = await openTask(detailed)
+    expect(container.textContent).not.toMatch(/\{\w+\}/u)
+  })
+})
+
+/**
+ * Attempts, classified failures, and resume, as the pages show them.
+ *
+ * These are the two questions a reader has that a bare status word cannot answer:
+ * "did this node get more than one try, and why did it stop?" and "was this output
+ * produced here, or carried over from the run this one continues?"
+ */
+describe('attempts and failures in the run detail', () => {
+  const retriedRun: IndexedRunView = {
+    ...run,
+    status: 'failed',
+    resumedFrom: 'run-earlier',
+    tasks: [
+      {
+        id: 'research',
+        status: 'done',
+        title: 'Research cooling',
+        dependsOn: [],
+        output: 'notes',
+        attempts: 1,
+        restored: true,
+      },
+      {
+        id: 'draft',
+        status: 'failed',
+        title: 'Draft 800 words',
+        dependsOn: ['research'],
+        attempts: 3,
+        attemptSessions: ['session-a', 'session-b', 'session-c'],
+        failure: {
+          kind: 'LOOP',
+          severity: 'HIGH',
+          retryable: false,
+          message: 'gave up after 3 attempts: upstream 503',
+          attempt: 3,
+          observedAt: Date.now(),
+        },
+      },
+      {
+        id: 'factcheck',
+        status: 'skipped',
+        title: 'Check claims',
+        dependsOn: ['draft'],
+        failure: {
+          kind: 'CASCADE',
+          severity: 'LOW',
+          retryable: false,
+          message: 'dependency "draft" failed',
+          attempt: 0,
+          observedAt: Date.now(),
+          causedBy: ['draft'],
+        },
+      },
+    ],
+  }
+
+  const openRetried = async (): Promise<HTMLElement> => {
+    catalog.fetchRuns.mockResolvedValue([retriedRun])
+    catalog.fetchRunDetail.mockResolvedValue({ run: retriedRun })
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template: templates[0],
+      runs: [retriedRun],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+    })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId={retriedRun.runId} />,
+    )
+    await act(async () => { await Promise.resolve() })
+    return container
+  }
+
+  it('counts the attempts under the status word', async () => {
+    const container = await openRetried()
+    const text = container.textContent ?? ''
+    expect(text).toContain('attempt 3')
+  })
+
+  it('names the failure kind in words, never by colour alone', async () => {
+    const container = await openRetried()
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['failure.kind.LOOP'])
+    expect(text).toContain(en['failure.kind.CASCADE'])
+  })
+
+  it('marks an output the run carried over rather than produced', async () => {
+    const container = await openRetried()
+    expect(container.textContent).toContain(en['task.restored'])
+  })
+
+  it('links a run to the one it resumed', async () => {
+    const container = await openRetried()
+    expect(container.textContent).toContain(en['runs.resumedFrom'])
+    const link = [...container.querySelectorAll('button')]
+      .find(button => button.textContent === 'run-earlier')
+    expect(link).toBeDefined()
+  })
+
+  it('shows the restored reason and the failure chain on the task detail', async () => {
+    const container = await openRetried()
+    const open = [...container.querySelectorAll('button')]
+      .find(button => button.textContent?.includes('research')) as HTMLButtonElement
+    await act(async () => { open.click(); await Promise.resolve() })
+    expect(container.textContent).toContain(en['task.restoredHint'])
+
+    const back = [...container.querySelectorAll('button')]
+      .find(button => button.textContent === en['task.backToRun']) as HTMLButtonElement
+    await act(async () => { back.click(); await Promise.resolve() })
+    const draft = [...container.querySelectorAll('button')]
+      .find(button => button.textContent?.includes('draft')) as HTMLButtonElement
+    await act(async () => { draft.click(); await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['failure.kind.LOOP'])
+    expect(text).toContain(en['task.failureTerminal'])
+    expect(text).toContain('gave up after 3 attempts')
+  })
+
+  it('does not invent an attempt count for a row written before attempts', async () => {
+    catalog.fetchRuns.mockResolvedValue([run])
+    catalog.fetchRunDetail.mockResolvedValue({ run })
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId={run.runId} />,
+    )
+    await act(async () => { await Promise.resolve() })
+    expect(container.textContent).not.toContain('attempt ')
+    expect(container.textContent).not.toContain(` ${en['task.attempts']}`)
+  })
+})
+
+describe('retry policy in the config view', () => {
+  const retried: TemplateSummaryView = {
+    id: 'tpl-retry',
+    name: 'retried',
+    currentVersion: 1,
+    versions: [{
+      version: 1,
+      defaults: { retry: { maxAttempts: 3, backoffMs: 1_000 } },
+      tasks: [
+        { id: 'shared', do: 'inherit the policy', dependsOn: [] },
+        { id: 'once', do: 'never retry', dependsOn: [], retry: { maxAttempts: 1 } },
+      ],
+    }],
+  }
+
+  it('shows the inherited policy and the node that overrides it', async () => {
+    catalog.fetchTemplates.mockResolvedValue([retried])
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template: retried,
+      runs: [],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+    })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    await act(async () => {
+      (container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    const config = [...container.querySelectorAll('.dsh-pipeline-tab')]
+      .find(tab => tab.textContent === en['config.tab']) as HTMLButtonElement
+    await act(async () => { config.click(); await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['config.retryTitle'])
+    expect(text).toContain('3 attempts')
+    expect(text).toContain(en['config.layer.template'])
+    expect(text).toContain('1 attempts')
+    expect(text).toContain(en['config.layer.task'])
+  })
+
+  it('names the host ceiling so a shortened policy is not a mystery', async () => {
+    catalog.fetchTemplates.mockResolvedValue([retried])
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template: retried,
+      runs: [],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 2, maxRetryBackoffMs: 10_000 },
+    })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    await act(async () => {
+      (container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    const config = [...container.querySelectorAll('.dsh-pipeline-tab')]
+      .find(tab => tab.textContent === en['config.tab']) as HTMLButtonElement
+    await act(async () => { config.click(); await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain('at most 2 attempts')
+    expect(text).toContain('10000ms')
+  })
+
+  it('renders no unfilled placeholder in the retry section', async () => {
+    catalog.fetchTemplates.mockResolvedValue([retried])
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template: retried,
+      runs: [],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+    })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    await act(async () => {
+      (container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    const config = [...container.querySelectorAll('.dsh-pipeline-tab')]
+      .find(tab => tab.textContent === en['config.tab']) as HTMLButtonElement
+    await act(async () => { config.click(); await Promise.resolve() })
     expect(container.textContent).not.toMatch(/\{\w+\}/u)
   })
 })

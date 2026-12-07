@@ -17,14 +17,19 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord, SessionId } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { PipelineError } from './errors.ts'
 import { agentOptionsOf, resolveTaskConfig, toTaskRuntimeConfig } from './config.ts'
 import type { ResolvedTaskConfig, TaskRuntimeConfig } from './config.ts'
+import { ABORTED, EMPTY_OUTPUT, RUNTIME_UNAVAILABLE, classifyFailure, cascadeFailure, loopFailure } from './failure.ts'
 import { registerRoutes } from './http.ts'
 import { createProjection } from './projection.ts'
 import type { PipelineState, ProjectedRun } from './projection.ts'
+import { planResume } from './resume.ts'
+import { backoffFor, resolveRetry, shouldRetry } from './retry.ts'
+import type { ResolvedRetry, RetryCeiling } from './retry.ts'
 import { DagRun } from './run.ts'
-import type { TaskOutcome, TaskTransition } from './run.ts'
+import type { TaskAdoption, TaskOutcome, TaskTransition } from './run.ts'
 import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
 import { buildTemplateRecord, issueMessages, latestVersionAt, matchesFilter, taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
@@ -33,6 +38,7 @@ import { outputWarning, parallelWarning, renderDraftMarkdown } from './preview.t
 import type { DraftTarget, StagedPreview, TemplateDraft, TemplateInspection } from './preview.ts'
 import type {
   CreateTemplateInput,
+  ResumeRunRequest,
   RunStatus,
   RunView,
   StartRunRequest,
@@ -45,7 +51,13 @@ import type {
 export { PipelineError } from './errors.ts'
 export type { PipelineErrorCode } from './errors.ts'
 export { DagRun } from './run.ts'
-export type { TaskOutcome, TaskTransition, DagRunOptions } from './run.ts'
+export type { TaskAdoption, TaskOutcome, TaskTransition, DagRunOptions } from './run.ts'
+export { FAILURE_KINDS, classifyFailure } from './failure.ts'
+export type { FailureEnvelope, FailureKind, FailureSeverity } from './failure.ts'
+export { RETRY_DEFAULTS, resolveRetry, shouldRetry, backoffFor } from './retry.ts'
+export type { RetryPolicy, RetryCeiling, ResolvedRetry } from './retry.ts'
+export { planResume, sameParams } from './resume.ts'
+export type { ResumeDecision, ResumePlan, ResumeRefusal } from './resume.ts'
 export { renderTaskPrompt } from './prompt.ts'
 export { validateTemplate } from './templates.ts'
 export * from './types.ts'
@@ -62,8 +74,15 @@ export interface Config {
   defaultProvider: string
   /** Maximum tasks executing at once. */
   maxConcurrentTasks: number
-  /** Per-task wall-clock limit in milliseconds. */
+  /** Per-attempt wall-clock limit in milliseconds. */
   taskTimeoutMs: number
+  /**
+   * Hard cap on a template's retry policy. A template may ask for fewer, never
+   * more, so a durable template cannot outspend the operator who owns this host.
+   */
+  maxTaskAttempts: number
+  /** Hard cap on any single backoff, in milliseconds. */
+  maxRetryBackoffMs: number
 }
 
 const TASK_LIST_LIMIT = 64
@@ -75,6 +94,22 @@ const createInputSchema = zod.object({
   defaults: templateDefaultsSchema.optional(),
 })
 
+/** Everything {@link PipelineService.launch} needs, once the version is chosen. */
+interface LaunchPlan {
+  /** The stored template the run belongs to. */
+  record: TemplateRecord
+  /** The exact version the run pins. */
+  version: TemplateRecord['versions'][number]
+  /** Run parameters, as recorded and as handed to every task. */
+  params?: JsonValue | undefined
+  /** Run-level provider override for tasks without their own `agent`. */
+  provider?: string | undefined
+  /** The terminal run this one continues, when it is a resume. */
+  resumedFrom?: string | undefined
+  /** Outputs a resumed run adopts instead of executing, keyed by task id. */
+  adopt?: ReadonlyMap<string, TaskAdoption> | undefined
+}
+
 /** The pipeline service. */
 export class PipelineService extends Service {
   static inject = ['agents', 'sessionProjections', 'sessions', 'subagents', 'storageDomain']
@@ -84,9 +119,13 @@ export class PipelineService extends Service {
     defaultProvider: z.string().default('spawn'),
     maxConcurrentTasks: z.number().default(4),
     taskTimeoutMs: z.number().default(7_200_000),
+    maxTaskAttempts: z.number().default(5),
+    maxRetryBackoffMs: z.number().default(30_000),
   })
 
   private readonly resolved: Config
+  /** The operator's ceiling on every template's retry policy. */
+  private readonly retryCeiling: RetryCeiling
   private domain!: Domain<typeof templatesDomain>
   private runs!: Domain<typeof runsDomain>
   private projection!: ProjectionHandle<PipelineState>
@@ -115,13 +154,22 @@ export class PipelineService extends Service {
     super(ctx, 'pipelines')
     const maxConcurrentTasks = config.maxConcurrentTasks ?? 4
     const taskTimeoutMs = config.taskTimeoutMs ?? 7_200_000
+    const maxTaskAttempts = config.maxTaskAttempts ?? 5
+    const maxRetryBackoffMs = config.maxRetryBackoffMs ?? 30_000
     if (!Number.isSafeInteger(maxConcurrentTasks) || maxConcurrentTasks < 1) {
       throw new Error(`dsh-pipeline: maxConcurrentTasks must be a positive integer, got ${String(maxConcurrentTasks)}`)
     }
     if (!Number.isFinite(taskTimeoutMs) || taskTimeoutMs <= 0) {
       throw new Error(`dsh-pipeline: taskTimeoutMs must be a positive number, got ${String(taskTimeoutMs)}`)
     }
-    this.resolved = { defaultProvider: config.defaultProvider ?? 'spawn', maxConcurrentTasks, taskTimeoutMs }
+    if (!Number.isSafeInteger(maxTaskAttempts) || maxTaskAttempts < 1) {
+      throw new Error(`dsh-pipeline: maxTaskAttempts must be a positive integer, got ${String(maxTaskAttempts)}`)
+    }
+    if (!Number.isFinite(maxRetryBackoffMs) || maxRetryBackoffMs < 0) {
+      throw new Error(`dsh-pipeline: maxRetryBackoffMs must be a non-negative number, got ${String(maxRetryBackoffMs)}`)
+    }
+    this.resolved = { defaultProvider: config.defaultProvider ?? 'spawn', maxConcurrentTasks, taskTimeoutMs, maxTaskAttempts, maxRetryBackoffMs }
+    this.retryCeiling = { maxAttempts: maxTaskAttempts, maxBackoffMs: maxRetryBackoffMs }
   }
 
   protected async [Service.init](): Promise<void> {
@@ -353,8 +401,110 @@ export class PipelineService extends Service {
    * @throws {@link PipelineError} for an unknown template/version or an unregistered provider.
    */
   async startRun(agent: Agent, request: StartRunRequest): Promise<RunView> {
-    const record = this.domain.table('templates').get(request.templateId)
-    if (record === undefined) throw new PipelineError(`unknown pipeline template "${request.templateId}"`, 'PIPELINE_TEMPLATE_NOT_FOUND')
+    const record = this.requireRunnableTemplate(request.templateId)
+    const versionNumber = request.templateVersion ?? record.currentVersion
+    const version = record.versions.find(item => item.version === versionNumber)
+    if (version === undefined) {
+      throw new PipelineError(`template "${record.id}" has no version ${versionNumber}`, 'PIPELINE_TEMPLATE_NOT_FOUND')
+    }
+    return this.launch(agent, {
+      record,
+      version,
+      ...request.params === undefined ? {} : { params: request.params },
+      ...request.agent === undefined ? {} : { provider: request.agent },
+    })
+  }
+
+  /**
+   * Continue a terminal run as a new one, adopting every finished task's output.
+   *
+   * The predecessor is never reopened: its terminal record is final, so a resume
+   * starts a new run pinned to the same version and parameters and dispatches only
+   * the tasks that did not finish ([ADR 0005](../../docs/adr/0005-resume-is-a-new-run-over-finished-tasks.md)).
+   * Its adopted outputs are read from the owning Session's projection, which is the
+   * untruncated record — the host catalog's clamped copy is for display only.
+   * @param agent - the calling agent; the predecessor must belong to its Session.
+   * @param request - which run to continue, and the parameters it must have used.
+   * @returns the new run view, status `running`, with `resumedFrom` set.
+   * @throws {@link PipelineError} when the run cannot be resumed.
+   */
+  async resumeRun(agent: Agent, request: ResumeRunRequest): Promise<RunView> {
+    const session = agent.session
+    const read = (): ProjectedRun | undefined =>
+      this.projection.stateOf(session).runs.find(run => run.runId === request.runId)
+    const initial = read()
+    if (initial === undefined) {
+      throw new PipelineError(`unknown pipeline run "${request.runId}"`, 'PIPELINE_RUN_NOT_FOUND')
+    }
+    if (this.live.has(request.runId)) {
+      throw new PipelineError(
+        `run ${request.runId} is still running; wait for it to settle, or abort it, before resuming`,
+        'PIPELINE_RUN_CONFLICT',
+      )
+    }
+    if (initial.status === 'running') {
+      // Recorded running but no scheduler holds it: the process that owned it is
+      // gone. Close it the way abort would, so the resume has a terminal source.
+      await this.abortRun(agent, request.runId)
+    }
+    // Re-read after any abort: planning against the stale snapshot would see the
+    // `in_progress` tasks the abort just closed and refuse to resume a run that
+    // is now resumable.
+    const predecessor = read() ?? initial
+    const record = this.requireRunnableTemplate(predecessor.templateId)
+    const version = record.versions.find(item => item.version === predecessor.templateVersion)
+    if (version === undefined) {
+      throw new PipelineError(
+        `template "${record.id}" no longer has version ${String(predecessor.templateVersion)}`,
+        'PIPELINE_TEMPLATE_NOT_FOUND',
+      )
+    }
+    const decision = planResume(
+      {
+        runId: predecessor.runId,
+        templateId: predecessor.templateId,
+        templateVersion: predecessor.templateVersion,
+        ...predecessor.params === undefined ? {} : { params: predecessor.params },
+        tasks: predecessor.tasks.map(task => ({
+          id: task.id,
+          status: task.status,
+          ...task.output === undefined ? {} : { output: task.output },
+        })),
+      },
+      version.tasks,
+      request.params === undefined ? predecessor.params : request.params,
+      predecessor.templateVersion,
+    )
+    if (!decision.ok) {
+      throw new PipelineError(
+        `run ${request.runId} cannot be resumed: ${decision.message}`,
+        'PIPELINE_RUN_NOT_RESUMABLE',
+        { violations: [decision.message] },
+      )
+    }
+    const adopt = new Map<string, TaskAdoption>()
+    for (const task of decision.plan.tasks) {
+      if (task.adopt) adopt.set(task.id, { output: task.output })
+    }
+    return this.launch(agent, {
+      record,
+      version,
+      ...predecessor.params === undefined ? {} : { params: predecessor.params },
+      ...request.agent === undefined ? {} : { provider: request.agent },
+      resumedFrom: predecessor.runId,
+      adopt,
+    })
+  }
+
+  /**
+   * Read the template a run may start from.
+   * @param templateId - template id.
+   * @returns the stored row.
+   * @throws {@link PipelineError} `PIPELINE_TEMPLATE_NOT_FOUND` or `PIPELINE_TEMPLATE_ARCHIVED`.
+   */
+  private requireRunnableTemplate(templateId: string): TemplateRecord {
+    const record = this.domain.table('templates').get(templateId)
+    if (record === undefined) throw new PipelineError(`unknown pipeline template "${templateId}"`, 'PIPELINE_TEMPLATE_NOT_FOUND')
     // An archived template is retired from the working set; starting it is
     // exactly what archiving promises not to happen until it is restored.
     if (record.archived === true) {
@@ -363,36 +513,50 @@ export class PipelineService extends Service {
         'PIPELINE_TEMPLATE_ARCHIVED',
       )
     }
-    const versionNumber = request.templateVersion ?? record.currentVersion
-    const version = record.versions.find(item => item.version === versionNumber)
-    if (version === undefined) {
-      throw new PipelineError(`template "${record.id}" has no version ${versionNumber}`, 'PIPELINE_TEMPLATE_NOT_FOUND')
-    }
+    return record
+  }
+
+  /**
+   * Record and dispatch one run of a template version.
+   *
+   * Shared by a fresh start and a resume, because both write the same records and
+   * differ only in what they adopt and whether they name a predecessor.
+   * @param agent - the calling agent; the run belongs to its Session.
+   * @param plan - the version to execute, its parameters and provider override,
+   *   the run it continues, and the outputs it adopts.
+   * @returns the run view as recorded, status `running`.
+   */
+  private async launch(agent: Agent, plan: LaunchPlan): Promise<RunView> {
+    const { record, version } = plan
     // Resolve every task's child configuration once, before anything starts, so a
     // provider or capability that cannot honour the template rejects the whole run
     // instead of failing one node halfway through.
     const configs = new Map<string, ResolvedTaskConfig>()
     const runtimes = new Map<string, TaskRuntimeConfig>()
+    const retries = new Map<string, ResolvedRetry>()
     for (const task of version.tasks) {
       const resolved = resolveTaskConfig(task, {
         defaultProvider: this.resolved.defaultProvider,
         ...version.defaults === undefined ? {} : { defaults: version.defaults },
-        ...request.agent === undefined ? {} : { runProvider: request.agent },
+        ...plan.provider === undefined ? {} : { runProvider: plan.provider },
       })
       configs.set(task.id, resolved)
       const runtime = toTaskRuntimeConfig(resolved)
       runtimes.set(task.id, runtime)
+      retries.set(task.id, resolveRetry(task.retry, version.defaults?.retry, this.retryCeiling))
       this.assertProviderSupports(runtime, task.id)
     }
     const session = agent.session
     const runId = `run-${randomUUID().replaceAll('-', '').slice(0, 12)}`
     const root = this.ctx.subagents.rootOf(agent)
 
-    // A run of more than one task gets a container Session that parents every
-    // task, so the run's Sessions appear as one family in the session tree
-    // instead of as loose siblings under the root. A single-task run needs no
-    // container: its one child already reads unambiguously.
-    const container = version.tasks.length > 1
+    // A run that dispatches more than one task gets a container Session that
+    // parents every one, so the run's Sessions appear as one family in the
+    // session tree instead of as loose siblings under the root. A single-task run
+    // needs none: its one child already reads unambiguously. A resumed run counts
+    // only the tasks it will actually execute — the adopted ones start no child.
+    const dispatched = version.tasks.filter(task => plan.adopt?.has(task.id) !== true).length
+    const container = dispatched > 1
       ? await this.startContainer(root, runId, record.name, version.version, runtimes)
       : undefined
     // Resolved per dispatch, not once: a container that has somehow been
@@ -407,11 +571,12 @@ export class PipelineService extends Service {
       runId,
       templateId: record.id,
       templateVersion: version.version,
-      ...request.params === undefined ? {} : { params: request.params },
+      ...plan.params === undefined ? {} : { params: plan.params },
       // The resolved configuration, so the run remains reproducible from its own
       // log even after the template gains a newer version.
       config: Object.fromEntries([...configs].map(([id, resolved]) => [id, toTaskRuntimeConfig(resolved)])),
       ...container === undefined ? {} : { containerSessionId: container.sessionId },
+      ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
     })
     for (const task of version.tasks) {
       const title = taskTitle(task.do)
@@ -433,7 +598,7 @@ export class PipelineService extends Service {
       })
     }
     // The catalog row exists before the first task runs, so the global panel can
-    // show a run — and its whole graph — from the moment `startRun` returns.
+    // show a run — and its whole graph — from the moment the call returns.
     const startedAt = Date.now()
     const tasks = version.tasks.map(task => {
       const title = taskTitle(task.do)
@@ -456,24 +621,35 @@ export class PipelineService extends Service {
       templateVersion: version.version,
       status: 'running',
       startedAt,
-      ...request.params === undefined ? {} : { params: request.params },
+      ...plan.params === undefined ? {} : { params: plan.params },
       config: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime])),
       tasks,
       ...container === undefined ? {} : { containerSessionId: container.sessionId },
+      ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
     }
 
     this.indexRows.set(runId, index)
     this.persistIndex(runId)
     const dag = new DagRun({
       tasks: version.tasks,
-      ...request.params === undefined ? {} : { params: request.params },
+      ...plan.params === undefined ? {} : { params: plan.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
-      execute: (task, prompt, signal, started) => this.executeTask(runId, runtimes.get(task.id), parentOfTask(), task, prompt, signal, started),
+      ...plan.adopt === undefined ? {} : { adopt: plan.adopt },
+      execute: (task, prompt, signal, started, attempt) =>
+        this.executeTask(runId, runtimes.get(task.id), parentOfTask(), task, prompt, signal, started, attempt),
+      decideRetry: (task, failure, attempt) => {
+        const policy = retries.get(task.id)
+        if (policy === undefined || !shouldRetry(policy, failure, attempt)) return undefined
+        return { delayMs: backoffFor(policy, attempt + 1) }
+      },
       onChange: transition => {
+        // Skipped and exhausted tasks carry a classified envelope too, so the
+        // catalog and the model read one vocabulary for every way a task ends.
+        const enriched = this.enrichTransition(transition, retries)
         this.record(() => {
-          appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...transition })
+          appendPluginRecord(session, 'plugin:dsh-pipeline/task', { version: 1, runId, ...enriched })
         })
-        this.updateIndexTask(runId, transition)
+        this.updateIndexTask(runId, enriched)
       },
       onFinish: status => {
         this.record(() => {
@@ -586,7 +762,13 @@ export class PipelineService extends Service {
     for (const task of run.tasks) {
       if (task.status !== 'pending' && task.status !== 'in_progress') continue
       appendPluginRecord(session, 'plugin:dsh-pipeline/task', {
-        version: 1, runId, taskId: task.id, status: 'skipped', error: 'run aborted',
+        version: 1,
+        runId,
+        taskId: task.id,
+        status: 'skipped',
+        error: 'run aborted',
+        skippedBy: 'abort',
+        failure: cascadeFailure('run aborted', undefined, Date.now()),
       })
     }
     appendPluginRecord(session, 'plugin:dsh-pipeline/status', { version: 1, runId, status: 'aborted' })
@@ -599,11 +781,19 @@ export class PipelineService extends Service {
    * @returns the provider a task falls back to when neither the template nor the
    *   run names one, plus the concurrency and timeout bounds.
    */
-  runtimeDefaults(): { defaultProvider: string; maxConcurrentTasks: number; taskTimeoutMs: number } {
+  runtimeDefaults(): {
+    defaultProvider: string
+    maxConcurrentTasks: number
+    taskTimeoutMs: number
+    maxTaskAttempts: number
+    maxRetryBackoffMs: number
+  } {
     return {
       defaultProvider: this.resolved.defaultProvider,
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
       taskTimeoutMs: this.resolved.taskTimeoutMs,
+      maxTaskAttempts: this.resolved.maxTaskAttempts,
+      maxRetryBackoffMs: this.resolved.maxRetryBackoffMs,
     }
   }
 
@@ -634,6 +824,9 @@ export class PipelineService extends Service {
     if (row?.containerSessionId !== undefined) sessions.add(row.containerSessionId)
     for (const task of row?.tasks ?? []) {
       if (task.childSessionId !== undefined) sessions.add(task.childSessionId)
+      // A retried task leaves one Session per attempt behind; archiving only the
+      // last one would strand the earlier attempts in the session list.
+      for (const id of task.attemptSessions ?? []) sessions.add(id)
     }
     let archived = 0
     const registry = this.ctx.get('workspaceRegistry')
@@ -904,9 +1097,13 @@ export class PipelineService extends Service {
     prompt: string,
     signal: AbortSignal,
     started: (childSessionId: string, provider: string) => void,
+    attempt: number,
   ): Promise<TaskOutcome> {
-    // AbortSignal.any covers both the run's cancellation and the per-task deadline.
-    const taskSignal = AbortSignal.any([signal, AbortSignal.timeout(this.resolved.taskTimeoutMs)])
+    // AbortSignal.any covers both the run's cancellation and this attempt's
+    // deadline. Each attempt gets its own clock: a timeout is a reason to try
+    // again, not a reason to shorten the next try.
+    const deadline = AbortSignal.timeout(this.resolved.taskTimeoutMs)
+    const taskSignal = AbortSignal.any([signal, deadline])
     // `runtime` is always present for a task of this run; the fallback keeps the
     // executor total for a caller that builds one by hand.
     const resolved: TaskRuntimeConfig = runtime ?? {
@@ -915,16 +1112,34 @@ export class PipelineService extends Service {
     }
     const provider = resolved.provider
     const agentOptions = agentOptionsOf(resolved)
-    const activation = await this.ctx.subagents.startActivation({
-      provider,
-      label: `pipeline ${runId} ${task.id}`,
-      delivery: 'caller',
-      parent: root,
-      prompt: [{ type: 'text', text: prompt }],
-      signal: taskSignal,
-      ...resolved.agentPreset === undefined ? {} : { agentPreset: resolved.agentPreset },
-      ...agentOptions === undefined ? {} : { agentOptions },
-    })
+    let activation: SubagentActivation
+    try {
+      activation = await this.ctx.subagents.startActivation({
+        provider,
+        label: `pipeline ${runId} ${task.id}${attempt > 1 ? ` #${String(attempt)}` : ''}`,
+        delivery: 'caller',
+        parent: root,
+        prompt: [{ type: 'text', text: prompt }],
+        signal: taskSignal,
+        ...resolved.agentPreset === undefined ? {} : { agentPreset: resolved.agentPreset },
+        ...agentOptions === undefined ? {} : { agentOptions },
+      })
+    } catch (error: unknown) {
+      // A provider the registry no longer holds cannot be retried, and saying so
+      // here keeps a missing backend from being reported as a flaky child.
+      const message = renderError(error)
+      const unavailable = this.ctx.subagents.getProvider(provider) === undefined
+      return {
+        error: message,
+        failure: classifyFailure({
+          message,
+          attempt,
+          at: Date.now(),
+          expectsOutput: false,
+          ...unavailable ? { reason: RUNTIME_UNAVAILABLE } : {},
+        }),
+      }
+    }
     started(activation.childId, provider)
     // A local provider reports only `stopReason: 'error'`; the model call's own
     // message lives in the child's `turn/end`. Watch for it here rather than
@@ -938,23 +1153,91 @@ export class PipelineService extends Service {
       const message = reason.error.message.trim()
       if (message !== '') failure = message
     })
+    const expectsOutput = task.output !== undefined && task.output.trim() !== ''
     try {
       const result = await Promise.race([activation.result, rejectionOnAbort(taskSignal)])
       if (result.stopReason !== 'completed') {
+        const message = result.diagnostic ?? failure ?? `child stopped with ${result.stopReason}`
         return {
-          error: result.diagnostic ?? failure ?? `child stopped with ${result.stopReason}`,
+          error: message,
+          failure: classifyFailure({ message, attempt, at: Date.now(), expectsOutput }),
         }
       }
-      return { output: result.output.filter(block => block.type === 'text').map(block => block.text).join('') }
+      const output = result.output.filter(block => block.type === 'text').map(block => block.text).join('')
+      // A task that promised an artifact and said nothing is suspect; a task whose
+      // point is a side effect legitimately says nothing, so it stays a success.
+      if (output.trim() === '' && expectsOutput) {
+        return {
+          error: 'the child completed without producing any output',
+          failure: classifyFailure({
+            message: 'the child completed without producing any output',
+            reason: EMPTY_OUTPUT,
+            attempt,
+            at: Date.now(),
+            expectsOutput,
+          }),
+        }
+      }
+      return { output }
     } catch (error: unknown) {
-      failure ??= renderError(error)
-      return { error: renderError(error) }
+      const message = failure ?? renderError(error)
+      // Distinguish the attempt's deadline from the run's abort: the first is
+      // retryable, the second is the operator stopping the run.
+      const timedOut = deadline.aborted && !signal.aborted
+      return {
+        error: message,
+        failure: classifyFailure({
+          message,
+          attempt,
+          at: Date.now(),
+          expectsOutput,
+          ...timedOut ? { timedOut: true } : signal.aborted ? { reason: ABORTED } : {},
+        }),
+      }
     } finally {
       stopWatching()
       await activation.dispose().catch((error: unknown) => {
         this.ctx.logger.warn(`dsh-pipeline: disposing task "${task.id}" failed: ${renderError(error)}`)
       })
     }
+  }
+
+  /**
+   * Attach the envelope a skip or an exhausted retry deserves.
+   *
+   * The scheduler reports *that* a task was skipped or failed; only the service
+   * knows the retry policy, so only it can tell "this failure is retryable"
+   * (which the executor already said) from "the retry budget is now spent"
+   * (which is a `LOOP`).
+   * @param transition - the raw scheduler transition.
+   * @param retries - resolved retry policies for this run.
+   * @returns the transition, with a failure envelope when it needs one.
+   */
+  private enrichTransition(
+    transition: TaskTransition,
+    retries: ReadonlyMap<string, ResolvedRetry>,
+  ): TaskTransition {
+    const at = Date.now()
+    if (transition.status === 'skipped' && transition.failure === undefined) {
+      const byAbort = transition.skippedBy === 'abort'
+      return {
+        ...transition,
+        failure: cascadeFailure(
+          transition.error ?? 'skipped',
+          byAbort ? undefined : transition.skippedBy,
+          at,
+        ),
+      }
+    }
+    const failure = transition.failure
+    const policy = retries.get(transition.taskId)
+    if (transition.status !== 'failed' || failure === undefined || policy === undefined) return transition
+    // The spec of a `LOOP` is "the policy ran out", not "this attempt failed":
+    // it only applies when there was a budget and a reason to spend it.
+    if (policy.maxAttempts > 1 && failure.retryable && (transition.attempt ?? 1) >= policy.maxAttempts) {
+      return { ...transition, failure: loopFailure(failure, transition.attempt ?? policy.maxAttempts) }
+    }
+    return transition
   }
 
   /** Contain a record failure: the run continues, but its projection will lag. */

@@ -64,3 +64,27 @@ Because every task runs in its own Session, every task can run on its own model.
 So the usual place to configure a pipeline is its template's `defaults`. Override on a task only where a node genuinely differs; override on a run only to move a whole run onto another provider without editing the template. The Config tab tags each resolved value with the layer that supplied it, so the cascade is visible rather than assumed.
 
 Task composition — tools, skills, prompt sections — is a DSH Agent preset, which is a Cordis plugin row in the profile, not a file. A task selects one with `agentPreset`, and the provider must support it.
+
+## Retry, failure, and resume
+
+A task is the unit that settles; an **attempt** is the unit that can fail. A retry starts a new child Session for the same task — deliberately not a continuation, because the second attempt would otherwise inherit whatever went wrong in the first, and because [ADR 0001](../docs/adr/0001-one-session-per-task.md)'s rule (a task sees its instruction, the run parameters, and its upstream outputs, nothing else) is what makes a task reproducible.
+
+Retry is **opt-in**: `retry` on a task, or on the version's `defaults`, takes `max_attempts`, `backoff_ms`, and `max_backoff_ms`. Omitted means one attempt, which is why every template written before this feature behaves exactly as before. The plugin config caps it (`maxTaskAttempts`, `maxRetryBackoffMs`), so a durable template cannot outspend the operator who owns the host. Dependents are skipped once the attempts are exhausted, not after the first failure.
+
+Each failed attempt records a **failure envelope** — `kind`, `severity`, `retryable`, `message`, `attempt`, `observedAt`, `causedBy` — and only four kinds are declared, because only four are observable here ([ADR 0006](adr/0006-classify-only-observable-failures.md)):
+
+| Kind | What the host saw | Retryable |
+|---|---|---|
+| `HARD` | a missing or unsuitable provider, a stopped child, or a timeout | transient stops and timeouts only |
+| `SILENT` | a completion with no text on a task that promised an `output` | yes |
+| `CASCADE` | the task never ran: a dependency failed, or the run was aborted | no |
+| `LOOP` | the attempts are spent | no |
+
+The status word alone cannot say "tried three times and then gave up" or "skipped because its dependency failed", so the run detail shows the attempt count and the kind — as a label, never as colour alone, and the task detail lists the message and what caused it.
+
+Resume is task-granular. A terminal run is never reopened: `pipeline_run` `resume` starts a **new run** pinned to the same version and parameters, adopts every `done` task's recorded output verbatim, and dispatches only the rest. Adopted tasks are written `done` with `restored: true`, so carried work reads differently from fresh work, and the new run names its predecessor in `resumedFrom`. A resumed run still draws the template's whole graph from its first moment.
+
+The adoption is only sound when the inputs are identical, so a resume refuses a changed `params` or version rather than pairing stale outputs with new inputs; it also refuses a run that already succeeded (that is `start`), a run still live in this process, and a task whose output was never recorded. The outputs come from the owning Session's projection — the untruncated record — because the catalog's 8 000-character clamp is for display only.
+
+Nothing resumes automatically. A restart still closes a `running` row as `aborted` with its unfinished tasks `skipped`; whether to spend the money again is a decision for a person or the agent, not a side effect of starting the host.
+

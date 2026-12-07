@@ -147,6 +147,12 @@ function TaskRow({ task, t, now, onOpenAside }: {
         {glyphOf(task.status)}
       </span>
       <span className="dsh-pipeline-taskTitle" title={label}>{label}</span>
+      {(task.attempts ?? 1) > 1
+        ? <span className="dsh-pipeline-tag">{fill(t('task.attemptCountInferred'), { n: task.attempts ?? 1 })}</span>
+        : null}
+      {task.restored === true
+        ? <span className="dsh-pipeline-tag" title={t('task.restoredHint')}>{t('task.restored')}</span>
+        : null}
       {onOpenAside === undefined
         ? <span className="dsh-pipeline-duration">{duration}</span>
         : (

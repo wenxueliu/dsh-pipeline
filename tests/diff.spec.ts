@@ -99,3 +99,39 @@ describe('diffVersions', () => {
     expect(diff.changed[0]?.after?.do).toBe('new work')
   })
 })
+
+describe('retry policy in a diff', () => {
+  it('reports a policy a version added to one task', () => {
+    const diff = diffVersions(
+      version(1, [task('a')]),
+      version(2, [task('a', { retry: { maxAttempts: 3, backoffMs: 500 } })]),
+    )
+    const change = diff.changed[0]?.changes.find(item => item.field === 'retry')
+    expect(change).toMatchObject({ before: '', after: '×3 wait 500ms' })
+  })
+
+  it('reports the version-level policy separately, because it moves every node', () => {
+    const diff = diffVersions(
+      version(1, [task('a')], { model: 'm1' }),
+      version(2, [task('a')], { model: 'm1', retry: { maxAttempts: 2 } }),
+    )
+    expect(diff.defaults.map(change => change.field)).toEqual(['retry'])
+    expect(diff.changed).toHaveLength(0)
+  })
+
+  it('treats the same policy on both sides as unchanged', () => {
+    const policy = { maxAttempts: 2, backoffMs: 1_000 }
+    expect(diffVersions(
+      version(1, [task('a', { retry: policy })]),
+      version(2, [task('a', { retry: { ...policy } })]),
+    ).empty).toBe(true)
+  })
+
+  it('reports a changed wait under the same policy name', () => {
+    const diff = diffVersions(
+      version(1, [task('a', { retry: { maxAttempts: 2, backoffMs: 500 } })]),
+      version(2, [task('a', { retry: { maxAttempts: 2, backoffMs: 2_000 } })]),
+    )
+    expect(diff.changed[0]?.changes[0]).toMatchObject({ field: 'retry', after: '×2 wait 2000ms' })
+  })
+})

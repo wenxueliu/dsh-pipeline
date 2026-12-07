@@ -115,7 +115,7 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 ### 几个要点
 
 - 每个任务都在**独立的新会话**里跑，所以任务的 `do` 要写成完整、自包含的指令——子会话看不到你与主智能体的对话历史，只能看到任务 prompt 里的 `do`、`params` 和上游任务的输出。
-- 任务之间靠 `depends_on` 串起来；依赖失败时，它的所有下游会被自动跳过，整个 run 记为 `failed`。
+- 任务之间靠 `depends_on` 串起来；依赖失败时，它的所有下游会被自动跳过，整个 run 记为 `failed`——若该任务带 `retry` 策略，则要等尝试次数用尽才跳。带未完成任务停下的 run 可以**恢复**成一个继承已完成任务的新 run。
 - provider 相关的报错（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`）现在**创建时**就会报——`preview` 列出来、`create` 直接拒绝，所以一条永远跑不起来的模板进不了目录。run 启动前还会再查一次，因为 registry 之后可能变，见下一节。
 
 ## 配置
@@ -132,7 +132,9 @@ bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pi
 |---|---|---|
 | `defaultProvider` | `spawn` | 既没写 `agent` 也没模板默认时使用的会话 provider |
 | `maxConcurrentTasks` | `4` | 同时执行的任务数 |
-| `taskTimeoutMs` | `7_200_000` | 单任务墙钟上限 |
+| `taskTimeoutMs` | `7_200_000` | 单次尝试的墙钟上限 |
+| `maxTaskAttempts` | `5` | 模板 `retry.max_attempts` 的上限；模板只能写得更少，不能更多 |
+| `maxRetryBackoffMs` | `30_000` | 单次重试等待的上限 |
 
 `defaultProvider` 指定一个已注册的会话 provider：`spawn` 是纯新会话后端，ACP provider 会拉起外部 agent（Codex、Claude Code）并交换文本。
 
@@ -159,6 +161,61 @@ provider 会贯穿全部四层；其余开关只走第 2、3 层。一次运行�
 
 模板可能指定宿主无法满足的 provider/model/preset 组合；这在**预览和创建**时就会被检查（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`），并在任何任务启动前再查一次——因为两者之间 registry 可能已经变了。但它无法预知某个**模型 id** 能否在 provider 的接口形态上被调用——那种失败会落在任务上，其 `error` 现在携带 provider 自己的原文（例如“model X must be called via /provider/v1/messages”）。
 
+## 重试、失败分类与恢复
+
+这三件事共用一套状态模型，所以要放在一起读：
+
+- 一个**任务**可以被*尝试*多次；
+- 每次失败的尝试带一个分类好的**失败信封**；
+- **恢复**把一次终态 run 以「新 run 继承已完成任务」的方式收尾。
+
+### 重试是可选的策略
+
+默认每个任务只尝试一次。`retry` 接受 `max_attempts`、`backoff_ms`、`max_backoff_ms`，可以写在单个任务上，也可以写在版本的 `defaults` 上供所有节点共享：
+
+```sh
+pipeline_template { "action": "preview", "name": "digest",
+  "defaults": { "retry": { "max_attempts": 2, "backoff_ms": 2000 } },
+  "tasks": [
+    { "id": "fetch", "do": "抓取订阅源", "retry": { "max_attempts": 4 } },
+    { "id": "write", "do": "写本期摘要", "depends_on": ["fetch"] }
+  ] }
+```
+
+不写就是一次尝试——这正是重试出现之前写下的模板行为一字不变的原因。插件配置是**上限**而不是默认值（`maxTaskAttempts`、`maxRetryBackoffMs`）：宿主机上的持久模板花不掉超过操作者允许的预算。
+
+每次重试都起一个**全新的子会话**，这是刻意的。接着失败的那个会话继续，会让第二次尝试继承第一次出的问题，也会破坏让任务可复现的规则：一个任务只看到它的指令、运行参数和上游输出，别的什么都看不到。代价是重试无法「就地恢复」已做的工作；需要那样做的节点必须拆成两个任务。
+
+等待从 `backoff_ms` 起指数增长、被 `max_backoff_ms` 封顶，不加抖动——操作者可以预测一个不稳定节点的成本。处于退避等待中的任务仍然占着自己的并发槽，否则一批重试的定时器同时到期后会突破 `maxConcurrentTasks`。下游是在**尝试次数用尽之后**被跳过，而不是第一次失败就跳过。
+
+### 失败是被分类的，不是只存一条字符串
+
+每次失败的尝试都记录一个信封：`kind`、`severity`、`retryable`、`message`、`attempt`、`observedAt`、`causedBy`。只声明四种，因为这四种才是这台宿主真能观测到的（[ADR 0006](docs/adr/0006-classify-only-observable-failures.md)）：
+
+| Kind | 宿主看到了什么 | 可重试 |
+|---|---|---|
+| `HARD` | provider 不存在或不支持所需运行时；activation 或子会话以错误结束；尝试超时 | 仅对瞬时停止或超时为是——宿主跑不了的运行时永远不重试 |
+| `SILENT` | 子会话正常结束但没有任何文本，而该任务声明了 `output` | 是 |
+| `CASCADE` | 任务根本没跑：上游失败，或 run 被中止 | 否 |
+| `LOOP` | 任务用尽了尝试次数 | 否——这是预算在说话 |
+
+`SILENT` 只对「承诺了产物」的任务成立。以副作用为目的的任务（写文件、发评论）本来就不该说话，把它当失败会让正确的 run 失败。
+
+harness_framework 的 `PARTIAL`、`CONTRADICTION`、`CONTEXT` **没有移植**：这里没有 fan-out、没有第二个输出可比对、也没有上下文窗口闸门，硬搬这些名字只能是猜。重试策略读信封里的 `retryable` 而不是解析消息，所以分类错了是策略 bug，而不是某条正则的措辞 bug。
+
+### 恢复是把 run 收尾成另一个 run
+
+带未完成任务停下的 run——`failed`、`aborted`、或被重启打断的 `interrupted`——已经关闭，它的终态记录是最终的。所以 `resume` 会起一个**新 run**，钉住同一个版本和同一份参数，如实继承每个 `done` 任务记录下来的输出，只派发剩下没完成的：
+
+```sh
+pipeline_run { "action": "get", "run_id": "run-abc123" }      # 失败：「draft」失败，「research」已完成
+pipeline_run { "action": "resume", "run_id": "run-abc123" }   # 新 run，继承「research」
+```
+
+检查点是任务边界，不是任务内部的游标：能跨 run 边界而不改变任务含义的状态，只有它已经发布的输出。被继承的任务记为 `done` 且 `restored: true`，读的人因此能分出「继承来的」和「这次跑的」；新 run 用 `resumedFrom` 指向前一个。
+
+继承的输出取自所属会话的 projection，也就是**未截断**的记录。目录里那份 8000 字符截断只用于展示，永远不作为恢复来源。以下情况会拒绝恢复：run 在本进程里仍存活；run 已经 `succeeded`（那是 `start`）；`params` 或版本不同（输入变了却继承旧输出，等于悄悄让输出失效）；模板期间被归档；任务超出 projection 的保留窗口。**没有任何自动恢复**——重启仍然把 `running` 行收成 `aborted`，要不要再花这笔钱由人决定。
+
 ## 工具
 
 `pipeline_template` — `preview` / `create` / `list` / `get` / `update` / `archive` / `unarchive`。**创作是两步**：`preview` 只校验、不写盘，一次返回全部 `violations`（带路径，如 `tasks[2].depends_on[0]: unknown task "reserch" (did you mean "research"?)`）、非阻断的 `warnings`，以及渲染好的 `markdown` 摘要；`create` 对同一份参数重新校验，然后**阻塞**等待用户在一张审阅卡片上点 **Create** 才落盘，用户选 **Keep editing** 时把反馈作为错误返回给模型。没有 `userQuestions` 服务、或调用方不是 live root agent 时一律拒绝，而不是放行。不带 `template_id` 的 create 会新建一个模板；带 `template_id` 时则追加一个版本，并保持早先版本不变。校验会拒绝空任务列表、重复 id、未知依赖或自依赖、环，以及这台宿主跑不起来的 provider/preset 组合。
@@ -169,7 +226,7 @@ provider 会贯穿全部四层；其余开关只走第 2、3 层。一次运行�
 - **`archive` 是归档，不是删除。** 一条已记录的 run 里写着它的模板，删掉那一行会让这个引用悬空；归档会保留每个版本和每次 run 的可读性，默认从 `list` 里隐藏，并且在恢复之前**既拒绝新的 run、也拒绝追加新版本**。它和 create 一样要过阻塞式确认。`unarchive` 直接恢复、不问任何人——因为恢复访问从来不是危险的方向。
 - **`update` 只改元数据**：名称和描述，且保持 id 不变，所以每次 run 都还链着它。传入空字符串 `description` 表示清空该字段。任务图按版本不可变：改任务图不是 update，而是新版本，也就是那条追加路径。
 
-`pipeline_run` — `start` / `get` / `list` / `abort`。`start` 立即返回 run id；任务在后台继续执行，模型轮询 `get`，直到状态为 `succeeded`、`failed`、`aborted` 或 `interrupted`。任务的 `output` 与 `error` 出现在同一个结果里。
+`pipeline_run` — `start` / `get` / `list` / `resume` / `abort` / `delete`。`start` 立即返回 run id；任务在后台继续执行，模型轮询 `get`，直到状态为 `succeeded`、`failed`、`aborted` 或 `interrupted`。任务的 `output` 与 `error` 出现在同一个结果里，同时还带 `attempts` 和它的 `failure` 信封。`resume` 把终态 run 续成新 run（见上文）。
 
 每个任务的 prompt 是如下形状的 JSON，与 harness_framework 一致：
 
@@ -177,11 +234,11 @@ provider 会贯穿全部四层；其余开关只走第 2、3 层。一次运行�
 { "do": "...", "input": { "params": { }, "upstream": { "<taskId>": "<output>" } }, "output": "..." }
 ```
 
-任务可以带自己的运行时配置——`agent`、`model`、`reasoning_effort`、`max_tokens`、`agent_preset`；create 还可以带一个 `defaults` 对象，字段相同但不含 `agent`。每个字段都可省略；省略后回退到哪一层，见 [一个任务如何解析配置](#一个任务如何解析配置)。由于每个任务在独立会话中运行，一条模板里的两个节点可以跑在两个不同模型上。
+任务可以带自己的运行时配置——`agent`、`model`、`reasoning_effort`、`max_tokens`、`agent_preset` 与 `retry`；create 还可以带一个 `defaults` 对象，字段相同但不含 `agent`。每个字段都可省略；省略后回退到哪一层，见 [一个任务如何解析配置](#一个任务如何解析配置)。由于每个任务在独立会话中运行，一条模板里的两个节点可以跑在两个不同模型上。
 
 ## 状态
 
-模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`，格式 v3，仍可读 v1 / v2 行）中，落盘为 `$DSH_HOME/storages/dsh_pipeline_templates.json`，因此能跨 Session 存活，并由宿主上的每个 Session 共享。v3 新增了生命周期字段（`archived`、`updatedAt`），两者都是可选的，所以旧行读出来不变。删除这个文件等于清空所有模板——**包括已归档的**，这是归档唯一无法撤销的操作。
+模板存放在 `dsh_pipeline_templates` storage domain（`ctx.storageDomain`，格式 v4，仍可读 v1–v3 行）中，落盘为 `$DSH_HOME/storages/dsh_pipeline_templates.json`，因此能跨 Session 存活，并由宿主上的每个 Session 共享。v3 新增了生命周期字段（`archived`、`updatedAt`），v4 新增任务与 defaults 上可选的 `retry` 策略，都是可选的，所以旧行读出来不变。删除这个文件等于清空所有模板——**包括已归档的**，这是归档唯一无法撤销的操作。
 
 一次运行会把自己的**已解析逐任务配置**写进它自己的 `plugin:dsh-pipeline/run` 记录，因此即使模板之后追加了路由不同的新版本，这次运行仍可从它自己的日志复现。
 
@@ -208,6 +265,7 @@ run 会以 `plugin:dsh-pipeline/run`、`/task` 和 `/status` 记录追加到所�
 
 - 该版本的可**复制 JSON 文档**——就是 `pipeline_template` 接受的形式，可以改完作为新版本追加；
 - **逐节点的生效配置表**：每个节点的每个运行时字段，解析后的值，以及标明来源层的标签（`插件默认`、`模板默认`、`节点覆盖`）；
+- **重试策略**：每个节点实际生效的尝试次数与等待、它来自哪一层，以及旁边写明的宿主上限——被截短的策略因此是看得见的，而不是一团谜；
 - 写清楚**解析顺序**，让这套级联不是口耳相传的规矩。
 
 页面在客户端重算解析结果，因此从未运行过的版本也能看；运行详情里的配置则读目录中该 run 自己存下的那份。
@@ -220,13 +278,13 @@ run 会以 `plugin:dsh-pipeline/run`、`/task` 和 `/status` 记录追加到所�
 
 - 状态、进度、耗时、会话 id；
 - **run 的 DAG**，每个节点按其实时状态着色并带符号；
-- 任务表：每个任务的**运行时**（它实际启动时用的 provider，以及 model、preset 和各开关）、依赖、错误，以及折叠起来的输出；
-- 在图里选中任一节点后的**任务详情**：状态、耗时与开始时间、执行它的子会话（可点击）、启动时的运行时、来自模板版本的指令与预期产物、作为兄弟任务链接的依赖，以及记录下来的输出或错误；
+- 任务表：每个任务的**运行时**（它实际启动时用的 provider，以及 model、preset 和各开关）、依赖、错误，以及折叠起来的输出；尝试过不止一次、或由恢复而来的任务，会在状态旁边直接说明；
+- 在图里选中任一节点后的**任务详情**：状态、尝试次数、耗时与开始时间、执行它的子会话（可点击）、启动时的运行时、来自模板版本的指令与预期产物、作为兄弟任务链接的依赖，以及记录下来的输出或错误；失败的任务还会给出失败类型、是否可重试、以及是谁导致了它——`CASCADE` 指向真正的上游任务，`LOOP` 指向最后一次尝试；
 - 该 run 的 `params`（JSON）。
 
 运行时那一列读的是 run 自己记录下的解析结果，因此即使模板之后追加了路由不同的新版本，它仍然是准的。早于解析结果存在的旧记录会回退到目录里保留的字段，哪项没有记录就显示 `—`，而不是编一个值。任务详情遵循同一条规则：目录里从未记录过的字段显示为未设置；当它来源的模板已被删除时，指令会如实报告为不可用。
 
-run 能回到它来自的模板——列表里的模板名和运行详情上的按钮都通向模板；模板也通向它的每一次运行，因此这个目录两个方向都能走。
+run 能回到它来自的模板——列表里的模板名和运行详情上的按钮都通向模板；模板也通向它的每一次运行，因此这个目录两个方向都能走。由恢复产生的 run 还会链回它继续的那次 run。
 
 ### DAG
 
@@ -291,11 +349,11 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 | **持久写入前的人工批准** | ✅ 对话框 | ✅ 阻塞式审阅卡片；没有可用的确认通道即视为拒绝 |
 | **模板版本之间的 diff** | ✅ | ❌ 所有版本都能看，但不做 diff |
 | **任务级详情页（attempt / 事件 / 产物）** | ✅ | ❌ 每个 run 只有一张 DAG + 一张表 |
-| 重试 / Attempt | ✅ Watchdog | ❌ 失败即终止，无重试 |
-| 失败分类信封 | ✅ 六类 taxonomy | ❌ 只存一条 error 字符串 |
+| 重试 / Attempt | ✅ Watchdog | ✅ 可选的 `retry`（任务级或 `defaults` 共享）；每次尝试都是全新子会话；受宿主上限约束 |
+| 失败分类信封 | ✅ 六类 taxonomy | ⚠️ 只声明宿主能观测的四类：`HARD`、`SILENT`、`CASCADE`、`LOOP`（`PARTIAL` / `CONTRADICTION` / `CONTEXT` 这里没有可观测依据） |
 | 恢复策略（PRIMARY/NARROWED/DEGRADED/HUMAN） | ✅ | ❌ |
 | 预算与熔断 | ✅ tokens/cost/tool calls/wall clock | ❌ 只有单任务超时 |
-| 检查点 / 断点续跑 | ✅ 版本化 checkpoint | ❌ 进程重启即 `interrupted`，永不恢复 |
+| 检查点 / 断点续跑 | ✅ 版本化 checkpoint | ⚠️ `pipeline_run` 的 `resume` 以“新 run 继承已完成任务”的方式续跑终态 run；进程重启本身仍只是 `interrupted`，要有人显式恢复 |
 | 暂停 / 恢复 | ✅ control API | ❌ 只有 abort |
 | Evaluator / 评审循环 | ✅ | ❌ |
 | 完成契约 / 产物校验 | ✅ required_artifacts/gates | ❌ `output` 仅是提示，不校验 |
@@ -305,7 +363,7 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 | Workspace 隔离 | ✅ worktree / controlled copy | ❌ 用调用方 cwd |
 | fan-in / 汇聚模式 | ⚠️ 有限 | ❌ |
 
-一句话：**当前是可用的 DAG 执行器，不是完整的编排控制平面。** 缺的主要是可靠性（重试 / 恢复 / 预算）与协作（评审 / 提案 / 变更）两层。若要补齐，建议按「重试 → 检查点恢复 → 失败分类 → 预算」的顺序做，因为前三者的状态模型会决定后面所有能力。
+一句话：**当前是带可靠性内核的 DAG 执行器，还不是完整的编排控制平面。** 重试、恢复、失败分类三者共用同一套状态模型：任务拥有多次 attempt，每次 attempt 带一个分类信封，恢复时把已完成任务的输出继承进一个新 run。仍缺的是预算与熔断，以及协作层（提案 / 变更集 / 评审循环）。
 
 ## 宿主目录
 
@@ -318,9 +376,9 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 ~/.dsh/storages/dsh_pipeline_runs.json      # 跨会话 run 目录，保留最新 400 条
 ```
 
-**目录是派生物，不是事实来源**：run 的完整细节仍在所属会话日志里，目录只保存身份、状态、记录下来的图（每个任务的 `depends_on`、provider），以及每个任务的输出或错误（每个任务截断到 8000 字符）。因此：
+**目录是派生物，不是事实来源**：run 的完整细节仍在所属会话日志里，目录只保存身份、状态、记录下来的图（每个任务的 `depends_on`、provider）、每个任务的尝试次数与每次尝试的子会话、分类后的 `failure`、输出是否为 `restored`、run 的 `resumedFrom`，以及每个任务的输出或错误（每个任务截断到 8000 字符）。因此：
 
-- 删掉 `dsh_pipeline_runs.json` 只会丢目录，不会丢任何 run 的真实记录；
+- 删掉 `dsh_pipeline_runs.json` 只会丢目录，不会丢任何 run 的真实记录；恢复（resume）读的是会话日志，不是目录里那份截断副本；
 - 启动时，上个进程留下的 `running` 行会被标记为 `aborted`，未完成任务标为 `skipped`，因为本进程里没有调度器能接手；
 - 目录不淘汰任何 run，直到有人显式删除。`pipeline_run` 的 `action: "delete"`（或页面）删除一个 run 并**归档**它的容器与任务会话：它们从会话列表里消失，但记录仍可读。归档用的是 DSH 自己的机制，记录不会被销毁，也可以在应用里取消归档；
 - 任务文本在写入时截断，单个失控输出不会把目录撑爆。
@@ -335,7 +393,8 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 
 ## 已知限制
 
-- 没有重试、审批、输出校验、失败回滚、暂停/恢复，也没有 fan-in 模式。某个任务失败只会跳过它的下游传递闭包，这就是全部失败策略。与 harness_framework 的完整差距见上面的能力对照。
+- 没有审批、输出校验、失败回滚、暂停/恢复、预算与熔断，也没有 fan-in 模式。重试是可选的且有界：模板不写 `retry` 时任务只尝试一次；用尽尝试次数的任务会跳过它的下游传递闭包。与 harness_framework 的完整差距见上面的能力对照。
+- 重试的每一次尝试都是**全新的子会话**，因此它无法接着上一次失败尝试做过的事情继续。需要“就地恢复”的节点必须拆成两个任务。
 - 任务作为调用方根 Agent 的子会话执行，`delivery: 'caller'`：没有任何完成通知到达模型，进度只能轮询。
 - 已归档的模板不在工作集里：在取消归档之前，`pipeline_run` 的 `start` 和 `pipeline_template` 的 `create` 都会以 `PIPELINE_TEMPLATE_ARCHIVED` 失败。归档之前记录下来的 run 保留其历史，仍可读。
 - 进程停止时仍在 `running` 的 run，从工具读回来是 `interrupted`，且永远不会续跑；`abort` 通过把剩余任务记为 skipped、run 记为 `aborted` 来收尾。侧栏面板读的是 projection，本身不含存活信息，因此在 `abort` 写下终态之前它仍显示为运行中。

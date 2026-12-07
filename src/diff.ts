@@ -42,6 +42,13 @@ export interface VersionDiff {
   empty: boolean
 }
 
+/** A retry policy, as the diff compares it. */
+export interface DiffRetry {
+  maxAttempts?: number | undefined
+  backoffMs?: number | undefined
+  maxBackoffMs?: number | undefined
+}
+
 /** One task of a version, as the diff needs to see it. */
 export interface DiffTask {
   id: string
@@ -53,6 +60,7 @@ export interface DiffTask {
   maxTokens?: number | undefined
   agentPreset?: string | undefined
   output?: string | undefined
+  retry?: DiffRetry | undefined
 }
 
 /** One version, as the diff needs to see it. */
@@ -65,13 +73,14 @@ export interface DiffVersion {
     reasoningEffort?: string | undefined
     maxTokens?: number | undefined
     agentPreset?: string | undefined
+    retry?: DiffRetry | undefined
   } | undefined
 }
 
 /** Task fields compared when a task exists in both versions. */
-const TASK_FIELDS = ['do', 'depends_on', 'agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'output'] as const
+const TASK_FIELDS = ['do', 'depends_on', 'agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'output', 'retry'] as const
 /** Version-level fields compared when both versions declare defaults. */
-const DEFAULT_FIELDS = ['provider', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset'] as const
+const DEFAULT_FIELDS = ['provider', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'retry'] as const
 
 /**
  * Render one task as comparable text, so a number and a string never compare equal
@@ -89,7 +98,26 @@ function taskFields(task: DiffTask): Record<string, string> {
     maxTokens: task.maxTokens === undefined ? '' : String(task.maxTokens),
     agentPreset: task.agentPreset ?? '',
     output: task.output ?? '',
+    retry: describeRetry(task.retry),
   }
+}
+
+/**
+ * Render a retry policy as comparable text.
+ *
+ * The fields travel together: "try twice, wait a second" is one policy even when
+ * only the wait changed, and a field-by-field diff would report the same policy
+ * as three unrelated edits.
+ * @param retry - the policy, if the task or the version declares one.
+ * @returns its text form, empty when nothing is authored.
+ */
+function describeRetry(retry: DiffRetry | undefined): string {
+  if (retry === undefined) return ''
+  const parts: string[] = []
+  if (retry.maxAttempts !== undefined) parts.push(`×${String(retry.maxAttempts)}`)
+  if (retry.backoffMs !== undefined) parts.push(`wait ${String(retry.backoffMs)}ms`)
+  if (retry.maxBackoffMs !== undefined) parts.push(`cap ${String(retry.maxBackoffMs)}ms`)
+  return parts.join(' ')
 }
 
 /**
@@ -142,6 +170,7 @@ function defaultsFields(version: DiffVersion): Record<string, string> {
     reasoningEffort: version.defaults?.reasoningEffort ?? '',
     maxTokens: version.defaults?.maxTokens === undefined ? '' : String(version.defaults.maxTokens),
     agentPreset: version.defaults?.agentPreset ?? '',
+    retry: describeRetry(version.defaults?.retry),
   }
 }
 

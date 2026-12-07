@@ -15,6 +15,17 @@ import { runRecordSchema, runStatusRecordSchema, taskRecordSchema } from './reco
 const MAX_RUNS = 50
 const TERMINAL = new Set(['done', 'failed', 'skipped'])
 
+const failureEnvelopeSchema = z.object({
+  kind: z.enum(['HARD', 'SILENT', 'CASCADE', 'LOOP']),
+  severity: z.enum(['LOW', 'MEDIUM', 'HIGH']),
+  retryable: z.boolean(),
+  message: z.string(),
+  attempt: z.number().int().nonnegative(),
+  observedAt: z.number(),
+  evidence: z.record(z.string(), z.string()).optional(),
+  causedBy: z.array(z.string().min(1)).optional(),
+})
+
 const taskViewSchema = z.object({
   id: z.string().min(1),
   status: z.enum(['pending', 'in_progress', 'done', 'failed', 'skipped']),
@@ -33,6 +44,12 @@ const taskViewSchema = z.object({
   error: z.string().optional(),
   startedAt: z.number().optional(),
   endedAt: z.number().optional(),
+  /** Attempts used so far, this one included. */
+  attempts: z.number().int().positive().optional(),
+  /** The latest failed attempt's classified envelope. */
+  failure: failureEnvelopeSchema.optional(),
+  /** Set when a resumed run adopted this task's output instead of running it. */
+  restored: z.boolean().optional(),
 })
 
 const runViewSchema = z.object({
@@ -43,6 +60,8 @@ const runViewSchema = z.object({
   startedAt: z.number(),
   endedAt: z.number().optional(),
   params: z.json().optional(),
+  /** The earlier run this one continues, when it was started by resume. */
+  resumedFrom: z.string().min(1).optional(),
   tasks: z.array(taskViewSchema),
 })
 
@@ -83,6 +102,11 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
   const model = data.model ?? previous?.model
   const agentPreset = data.agentPreset ?? previous?.agentPreset
   const title = data.title ?? previous?.title
+  const attempts = data.attempt ?? previous?.attempts
+  const failure = data.failure ?? previous?.failure
+  // A later attempt reopens a task an earlier one settled, so the failure it
+  // carries is history rather than its current state.
+  const reopened = data.status === 'in_progress' && (data.attempt ?? 0) > 1
   const next: ProjectedTask = {
     id: data.taskId,
     status: data.status,
@@ -93,12 +117,15 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
     ...agentPreset === undefined ? {} : { agentPreset },
     ...childSessionId === undefined ? {} : { childSessionId },
     ...data.output === undefined ? {} : { output: data.output },
-    ...data.error === undefined ? {} : { error: data.error },
+    ...data.error === undefined || reopened ? {} : { error: data.error },
     ...previousStartedAt === undefined ? {} : { startedAt: previousStartedAt },
-    ...previousEndedAt === undefined ? {} : { endedAt: previousEndedAt },
+    ...attempts === undefined ? {} : { attempts },
+    ...failure === undefined ? {} : { failure },
+    ...data.restored === undefined ? {} : { restored: data.restored },
   }
   if (data.status === 'in_progress' && previousStartedAt === undefined) next.startedAt = time
   if (TERMINAL.has(data.status)) next.endedAt = time
+  else if (previousEndedAt !== undefined && !reopened) next.endedAt = previousEndedAt
   return index < 0 ? [...tasks, next] : tasks.map((task, position) => position === index ? next : task)
 }
 
@@ -122,6 +149,7 @@ export function foldRecord(state: PipelineState, type: string, data: unknown, ti
       startedAt: time,
       tasks: [],
       ...record.params === undefined ? {} : { params: record.params },
+      ...record.resumedFrom === undefined ? {} : { resumedFrom: record.resumedFrom },
     }]
     return { ...state, runs: runs.slice(-MAX_RUNS) }
   }
@@ -161,8 +189,9 @@ export function createProjection(): ProjectionDefinition<'pipeline', PipelineSta
 } {
   return {
     key: 'pipeline',
-    // 4: task views carry the resolved model and agent preset too.
-    stateVersion: 4,
+    // 5: task views carry attempts and the classified failure, and a run its
+    // `resumedFrom`, so a retried or adopted node reads as what it is.
+    stateVersion: 5,
     stateSchema,
     wire: {
       viewSchema: stateSchema.omit({ sessionId: true, inherited: true }),

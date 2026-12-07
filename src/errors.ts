@@ -15,6 +15,8 @@ export type PipelineErrorCode =
   | 'PIPELINE_TEMPLATE_ARCHIVED'
   | 'PIPELINE_CONFIRMATION_UNAVAILABLE'
   | 'PIPELINE_CONFIRMATION_DECLINED'
+  | 'PIPELINE_RUN_CONFLICT'
+  | 'PIPELINE_RUN_NOT_RESUMABLE'
 
 /** Typed error for pipeline failures. */
 export class PipelineError extends HarnessError {

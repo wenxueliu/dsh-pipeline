@@ -38,6 +38,10 @@ _Avoid_: prerequisite, blocker
 The fresh Session created to execute one task. It sees none of the conversation and receives only its instruction, the run parameters, and its upstream tasks' outputs.
 _Avoid_: subagent, worker, agent
 
+**Restored task**:
+A task a resumed run did not execute again: it inherits the earlier run's recorded output verbatim, and the run marks it so a reader can tell adopted work from fresh work.
+_Avoid_: cached, reused, skipped (that means it never ran)
+
 **Owning Session**:
 The Session that started a run, which owns the run's records and is the only Session whose surfaces list it.
 _Avoid_: parent Session
@@ -54,9 +58,25 @@ _Avoid_: executor, runner, backend
 The resolved configuration a child Session starts with: provider, model, reasoning effort, output-token cap, and agent preset.
 _Avoid_: config, profile
 
-**Model**:
-The language model a child Session runs on; it is inherited through the runtime layers unless a task overrides it.
-_Avoid_: wire, backend
+**Attempt**:
+One execution of one task: a fresh child Session, its own span, and its own outcome. A task may have several, in order; the task is the unit that eventually settles, the attempt is the unit that can fail.
+_Avoid_: try, run (a run is the whole graph), retry (that is the policy, not the execution)
+
+**Retry policy**:
+How many attempts a task is allowed and how long to wait between them, authored on the template version's `defaults` or on the task itself.
+_Avoid_: backoff (that is one field of it), resilience
+
+**Failure envelope**:
+The classified record of one failed attempt: its kind, severity, retryability, message, and the failure that caused it when there is one.
+_Avoid_: error (that is the message), report
+
+**Failure kind**:
+The small taxonomy of ways an attempt can fail that this host can actually observe — `HARD`, `SILENT`, `CASCADE`, `LOOP` — never a code from a domain the host cannot measure.
+_Avoid_: error type, status
+
+**Resume**:
+Continuing a terminal run as a new run that re-executes only the tasks that did not finish and adopts every finished task's output as it was.
+_Avoid_: retry (that repeats one task inside a run), replay (that would redo finished work), continue
 
 **Agent preset**:
 A named child composition — tools, skills, and prompt sections — that a task's child Session can adopt.

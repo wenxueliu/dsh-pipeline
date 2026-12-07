@@ -371,7 +371,13 @@ async function mountedFixture(): Promise<MountedFixture> {
     sessionId: brandString<SessionId>('container-run-root'),
     agentOptions: { provider: 'scripted', model: 'scripted' },
   })
-  await ctx.plugin(PipelineService, { defaultProvider: 'local', maxConcurrentTasks: 4, taskTimeoutMs: 30_000 })
+  await ctx.plugin(PipelineService, {
+    defaultProvider: 'local',
+    maxConcurrentTasks: 4,
+    taskTimeoutMs: 30_000,
+    maxTaskAttempts: 5,
+    maxRetryBackoffMs: 30_000,
+  })
   const service = ctx.pipelines
   return {
     ctx,

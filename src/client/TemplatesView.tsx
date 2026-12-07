@@ -218,7 +218,14 @@ export interface TemplateDetailViewProps {
 type DetailState =
   | { status: 'loading' }
   | { status: 'failed'; message: string }
-  | { status: 'ready'; template: TemplateSummaryView; runs: IndexedRunView[]; defaultProvider: string }
+  | {
+    status: 'ready'
+    template: TemplateSummaryView
+    runs: IndexedRunView[]
+    defaultProvider: string
+    maxTaskAttempts: number
+    maxRetryBackoffMs: number
+  }
 
 /**
  * One template: version picker, its DAG, the task table, and its runs.
@@ -241,6 +248,8 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
           template: detail.template,
           runs: detail.runs,
           defaultProvider: detail.defaults.defaultProvider,
+          maxTaskAttempts: detail.defaults.maxTaskAttempts,
+          maxRetryBackoffMs: detail.defaults.maxRetryBackoffMs,
         })
         setVersion(undefined)
       })
@@ -274,7 +283,7 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
     )
   }
 
-  const { template, runs, defaultProvider } = state
+  const { template, runs, defaultProvider, maxTaskAttempts, maxRetryBackoffMs } = state
   const current = version ?? template.currentVersion
   const selectedVersion = template.versions.find(item => item.version === current)
     ?? template.versions[template.versions.length - 1]
@@ -371,7 +380,16 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
           </section>
         )
         : view === 'config'
-          ? <ConfigView t={t} template={template} version={selectedVersion} defaultProvider={defaultProvider} />
+          ? (
+            <ConfigView
+              t={t}
+              template={template}
+              version={selectedVersion}
+              defaultProvider={defaultProvider}
+              maxTaskAttempts={maxTaskAttempts}
+              maxRetryBackoffMs={maxRetryBackoffMs}
+            />
+          )
           : <DiffView t={t} versions={template.versions} current={current} />}
 
       <section className="dsh-pipeline-section">

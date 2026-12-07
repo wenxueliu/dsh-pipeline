@@ -172,9 +172,94 @@ describe('container session in the catalog', () => {
     expect(runIndexSchema.parse(run('run-1')).containerSessionId).toBeUndefined()
   })
 
-  it('accepts a v4 row through the compatible window', () => {
-    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4])
-    expect(runsDomain.version).toBe(5)
+  it('accepts every earlier row through the compatible window', () => {
+    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5])
+    expect(runsDomain.version).toBe(6)
   })
 })
 
+
+describe('attempts and failures in the catalog', () => {
+  const base = runIndexSchema.parse(run('run-1', {
+    status: 'running',
+    tasks: [{ id: 'a', status: 'pending' }, { id: 'b', status: 'pending' }],
+  }))
+
+  it('counts attempts and keeps every attempt session', () => {
+    const first = foldTaskChange(base, { taskId: 'a', status: 'in_progress', at: 1, attempt: 1, childSessionId: 's-1' })
+    const retry = foldTaskChange(first, { taskId: 'a', status: 'in_progress', at: 2, attempt: 2, childSessionId: 's-2' })
+    expect(retry.tasks[0]).toMatchObject({ attempts: 2, attemptSessions: ['s-1', 's-2'] })
+  })
+
+  it('reopens a task when a later attempt starts, so it does not read as settled', () => {
+    const failed = foldTaskChange(base, {
+      taskId: 'a',
+      status: 'failed',
+      at: 5,
+      attempt: 1,
+      error: 'boom',
+      failure: {
+        kind: 'HARD',
+        severity: 'HIGH',
+        retryable: true,
+        message: 'boom',
+        attempt: 1,
+        observedAt: 5,
+      },
+    })
+    expect(failed.tasks[0]?.endedAt).toBe(5)
+    const retried = foldTaskChange(failed, { taskId: 'a', status: 'in_progress', at: 9, attempt: 2 })
+    expect(retried.tasks[0]?.status).toBe('in_progress')
+    expect(retried.tasks[0]?.endedAt).toBeUndefined()
+    expect(retried.tasks[0]?.error).toBeUndefined()
+  })
+
+  it('records the classified envelope the run reported', () => {
+    const failure = {
+      kind: 'LOOP' as const,
+      severity: 'HIGH' as const,
+      retryable: false,
+      message: 'gave up after 2 attempts',
+      attempt: 2,
+      observedAt: 7,
+    }
+    const next = foldTaskChange(base, { taskId: 'a', status: 'failed', at: 7, attempt: 2, error: 'boom', failure })
+    expect(next.tasks[0]?.failure).toEqual(failure)
+  })
+
+  it('accepts a failure kind the schema knows and rejects one it does not', () => {
+    const withFailure = run('run-1', {
+      tasks: [{
+        id: 'a',
+        status: 'failed',
+        failure: { kind: 'PARTIAL', severity: 'LOW', retryable: false, message: 'x', attempt: 1, observedAt: 1 },
+      }],
+    })
+    // PARTIAL is not a kind this host can observe, so the catalog must not accept
+    // it as one — ADR 0006's whole point.
+    expect(runIndexSchema.safeParse(withFailure).success).toBe(false)
+  })
+
+  it('marks a restored task and its adopted output', () => {
+    const next = foldTaskChange(base, {
+      taskId: 'a',
+      status: 'done',
+      at: 3,
+      attempt: 1,
+      output: 'carried over',
+      restored: true,
+    })
+    expect(next.tasks[0]).toMatchObject({ status: 'done', output: 'carried over', restored: true })
+  })
+
+  it('carries the predecessor id on a resumed run', () => {
+    expect(runIndexSchema.parse(run('run-2', { resumedFrom: 'run-1' })).resumedFrom).toBe('run-1')
+  })
+
+  it('reads a row written before attempts existed without inventing a count', () => {
+    const legacy = runIndexSchema.parse(run('run-3', { tasks: [{ id: 'a', status: 'done' }] }))
+    expect(legacy.tasks[0]?.attempts).toBeUndefined()
+    expect(legacy.tasks[0]?.failure).toBeUndefined()
+    expect(legacy.tasks[0]?.restored).toBeUndefined()
+  })
+})

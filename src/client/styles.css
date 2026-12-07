@@ -834,6 +834,43 @@
   white-space: nowrap;
 }
 
+/* Attempts and classified failures: one line of small tags beside a status word,
+   so "tried twice, then gave up" and "skipped because upstream failed" both read
+   without opening the node. */
+.dsh-pipeline-attempts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.dsh-pipeline-attempts .dsh-pipeline-tag,
+.dsh-pipeline-status + .dsh-pipeline-tag {
+  margin-left: 4px;
+}
+
+/* A failure kind is a state, so it may carry colour — but the label always says
+   which kind, because colour alone is not a label. */
+.dsh-pipeline-tag[data-kind='LOOP'],
+.dsh-pipeline-tag[data-kind='HARD'] {
+  border-color: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.dsh-pipeline-tag[data-kind='SILENT'] {
+  border-color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-border-l1));
+}
+
+.dsh-pipeline-tag[data-kind='CASCADE'] {
+  border-style: dashed;
+}
+
+/* A restored node is not fresh work; the muted outline says so. */
+.dsh-pipeline-tag[data-restored='true'] {
+  border-style: dashed;
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .dsh-pipeline-cardId,
 .dsh-pipeline-mono {
   color: var(--dsw-alias-label-tertiary);
@@ -1453,4 +1490,11 @@
 .dsh-pipeline-cardBadge--archived::before {
   content: '⊘';
   margin-right: 3px;
+}
+
+/* The retry list reuses the layers list's shape but is its own list: the config
+   view's tests pick the cascade list by its class, and a reader should not have
+   to parse retries as if they were resolution layers. */
+.dsh-pipeline-retryList {
+  margin-bottom: 6px;
 }

@@ -12,7 +12,7 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { declinedError, reviewDraft } from './confirm.ts'
 import type { UserQuestions } from './confirm.ts'
 import { PipelineError } from './errors.ts'
-import type { CreateTemplateInput, TaskDefaultsView, TaskDefinition } from './types.ts'
+import type { CreateTemplateInput, RetryPolicyView, TaskDefaultsView, TaskDefinition } from './types.ts'
 
 /** Cordis plugin name. */
 export const name = 'pipeline-tools'
@@ -57,6 +57,20 @@ function callingAgent(agent: Agent | undefined, toolName: string): Agent {
   return agent
 }
 
+/** Normalize one authored retry policy from the tool's snake_case arguments. */
+function retryOf(retry: {
+  max_attempts?: number | undefined
+  backoff_ms?: number | undefined
+  max_backoff_ms?: number | undefined
+} | undefined): RetryPolicyView | undefined {
+  if (retry === undefined) return undefined
+  return {
+    ...retry.max_attempts === undefined ? {} : { maxAttempts: retry.max_attempts },
+    ...retry.backoff_ms === undefined ? {} : { backoffMs: retry.backoff_ms },
+    ...retry.max_backoff_ms === undefined ? {} : { maxBackoffMs: retry.max_backoff_ms },
+  }
+}
+
 /** Normalize one authored task from the tool's snake_case arguments. */
 function taskOf(task: {
   id: string
@@ -68,7 +82,13 @@ function taskOf(task: {
   max_tokens?: number | undefined
   agent_preset?: string | undefined
   output?: string | undefined
+  retry?: {
+    max_attempts?: number | undefined
+    backoff_ms?: number | undefined
+    max_backoff_ms?: number | undefined
+  } | undefined
 }): TaskDefinition {
+  const retry = retryOf(task.retry)
   return {
     id: task.id,
     do: task.do,
@@ -79,6 +99,7 @@ function taskOf(task: {
     ...task.max_tokens === undefined ? {} : { maxTokens: task.max_tokens },
     ...task.agent_preset === undefined ? {} : { agentPreset: task.agent_preset },
     ...task.output === undefined ? {} : { output: task.output },
+    ...retry === undefined ? {} : { retry },
   }
 }
 
@@ -89,16 +110,34 @@ function defaultsOf(defaults: {
   reasoning_effort?: string | undefined
   max_tokens?: number | undefined
   agent_preset?: string | undefined
+  retry?: {
+    max_attempts?: number | undefined
+    backoff_ms?: number | undefined
+    max_backoff_ms?: number | undefined
+  } | undefined
 } | undefined): TaskDefaultsView | undefined {
   if (defaults === undefined) return undefined
+  const retry = retryOf(defaults.retry)
   return {
     ...defaults.provider === undefined ? {} : { provider: defaults.provider },
     ...defaults.model === undefined ? {} : { model: defaults.model },
     ...defaults.reasoning_effort === undefined ? {} : { reasoningEffort: defaults.reasoning_effort },
     ...defaults.max_tokens === undefined ? {} : { maxTokens: defaults.max_tokens },
     ...defaults.agent_preset === undefined ? {} : { agentPreset: defaults.agent_preset },
+    ...retry === undefined ? {} : { retry },
   }
 }
+
+/** A task's retry policy, authored once and inherited by every task without one. */
+const RETRY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    max_attempts: { type: 'integer', description: 'Total attempts, the first included; 1 (the default) means no retry. Capped by the host config.' },
+    backoff_ms: { type: 'integer', description: 'Wait before the first retry, doubled per attempt; default 1000.' },
+    max_backoff_ms: { type: 'integer', description: 'Cap on any single wait; default 30000 and capped by the host.' },
+  },
+} as const
 
 const TASK_ITEM_SCHEMA = {
   type: 'object',
@@ -112,7 +151,8 @@ const TASK_ITEM_SCHEMA = {
     reasoning_effort: { type: 'string', description: 'Adapter-owned reasoning effort for this task, e.g. "high".' },
     max_tokens: { type: 'integer', description: 'Per-request output-token cap for this task.' },
     agent_preset: { type: 'string', description: 'Agent preset id giving this task\'s child its own composition; the provider must support it.' },
-    output: { type: 'string', description: 'Expected artifact, passed to the child as guidance.' },
+    output: { type: 'string', description: 'Expected artifact, passed to the child as guidance. Also what a SILENT failure is judged against.' },
+    retry: RETRY_SCHEMA,
   },
 } as const
 
@@ -126,6 +166,7 @@ const DEFAULTS_SCHEMA = {
     reasoning_effort: { type: 'string', description: 'Reasoning effort every task without its own uses.' },
     max_tokens: { type: 'integer', description: 'Output-token cap every task without its own uses.' },
     agent_preset: { type: 'string', description: 'Agent preset every task without its own uses.' },
+    retry: RETRY_SCHEMA,
   },
 } as const
 
@@ -145,6 +186,7 @@ export function apply(ctx: Context): void {
       'create without template_id starts a new template. create with template_id appends a new version and leaves earlier versions intact. Templates persist across sessions; prefer appending a version over creating a duplicate template when revising a pipeline.',
       'Example round: preview { "action": "preview", "name": "tech-article", "tasks": [ { "id": "research", "do": "Research the topic and list findings", "output": "notes" }, { "id": "draft", "do": "Write 800 words from the notes", "depends_on": ["research"], "output": "draft" } ] } → then create with the same name and tasks.',
       'Each task runs in its own new Session, so it can pick its own model: set `defaults` once for the whole template (provider, model, reasoning_effort, max_tokens, agent_preset) and let a task override any of them. Resolution order is plugin default → template defaults → task. A run may override the provider for every task.',
+      'RETRY IS OPT-IN. `retry` (on a task, or on `defaults` for every task) takes `max_attempts`, `backoff_ms`, and `max_backoff_ms`. Omitted means one attempt — the default, and the right answer unless the user asked for a resilient step. A retried attempt runs in a FRESH Session, so a retry cannot build on what the failed attempt did; if a node must recover work in place, split it into two tasks instead. This host caps whatever you author, so a large number here is a request, not a promise.',
       'List before creating when the user may already have a suitable template: when the user asks for a workflow in a scenario the catalog already covers, run that template with new params instead of building a near-duplicate.',
       'The catalog is filterable: action "list" takes `query` (matches name, description, or id) and `include_archived`. Archiving is how a template is retired — nothing is deleted, because a recorded run names its template; an archived template keeps its versions, refuses new runs, and comes back with action "unarchive". "archive" needs the template_id and blocks on a confirmation; "unarchive" needs only the id, because restoring access is never the risky direction.',
       'To change a template\'s name or description, use action "update" with template_id plus the fields to change; it keeps the id, so runs stay linked. The task graph is immutable per version — to change it, preview and create again with the same template_id to append a version. That append IS how an SOP is adjusted; it is not the same act as creating a new template.',
@@ -258,19 +300,21 @@ export function apply(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'pipeline_run',
     description: [
-      'Start, inspect, list, abort, or delete pipeline runs of a template created by pipeline_template.',
+      'Start, inspect, list, resume, abort, or delete pipeline runs of a template created by pipeline_template.',
       'start returns immediately with the run id; the tasks keep executing in the background.',
       'Poll with action "get" until status is succeeded, failed, aborted, or interrupted, then read each task output from the same result. There is no completion notification, so report progress to the user between polls instead of waiting silently.',
       'Example: pipeline_run { "action": "start", "template_id": "tech-article", "params": { "topic": "cooling" } }, then pipeline_run { "action": "get", "run_id": "<run id>" } until it settles.',
-      'A run belongs to this session; other sessions cannot see it. "interrupted" means the process restarted before it finished: abort it, then start a new run.',
+      'A task that failed may already have been retried: read each task\'s `attempts` and its `failure.kind`. "LOOP" means its retry budget is spent; "HARD" with a runtime message means this host cannot run it and another attempt will not help.',
+      'When a run stopped with unfinished tasks (failed, aborted, or interrupted), use action "resume": it starts a NEW run that keeps every finished task\'s output and re-executes only the rest. The old run is left as it was, and the new one names it in `resumedFrom`. A resume needs the same template version and the same `params`; a succeeded run is not resumable — start it again instead. Nothing resumes automatically after a restart, so deciding to spend the money again is yours.',
+      'A run belongs to this session; other sessions cannot see it. "interrupted" means the process restarted before it finished: resume it, or abort it and start a new run.',
       'delete removes a run from the host catalog and archives its container and task Sessions, so they leave the session list while their records stay readable. Use it when the user asks to clear a run; it is not reversible from here, but the records are not destroyed.',
     ].join(' '),
     parameters: {
-      action: { type: 'string', required: true, enum: ['start', 'get', 'list', 'abort', 'delete'], description: 'Operation to perform.' },
-      run_id: { type: 'string', description: 'Run id: required for get, abort, and delete.' },
+      action: { type: 'string', required: true, enum: ['start', 'get', 'list', 'resume', 'abort', 'delete'], description: 'Operation to perform.' },
+      run_id: { type: 'string', description: 'Run id: required for get, resume, abort, and delete.' },
       template_id: { type: 'string', description: 'Template to run, required for start.' },
       template_version: { type: 'integer', description: 'Template version to run; defaults to the current version.' },
-      params: { type: 'json', description: 'Run parameters passed to every task as input.params.' },
+      params: { type: 'json', description: 'Run parameters passed to every task as input.params. On a resume it must match the run being continued.' },
       agent: { type: 'string', description: 'Subagent provider for tasks without their own agent; omit to use the pipeline default.' },
     },
     output: jsonOutput({ type: 'json' }),
@@ -292,6 +336,15 @@ export function apply(ctx: Context): void {
         })
       }
       if (args.run_id === undefined) throw new ToolArgsError([`run_id is required for action "${args.action}"`])
+      if (args.action === 'resume') {
+        return asJson({
+          run: await ctx.pipelines.resumeRun(caller, {
+            runId: args.run_id,
+            ...args.params === undefined ? {} : { params: args.params },
+            ...args.agent === undefined ? {} : { agent: args.agent },
+          }),
+        })
+      }
       if (args.action === 'delete') {
         const result = await ctx.pipelines.deleteRun(caller, args.run_id)
         return asJson({ deleted: args.run_id, archived: result.archived })

@@ -16,7 +16,7 @@ import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
 import type { IndexedRunView, RunStatus, TaskConfigView, TemplateVersionView } from './wire.ts'
 import { TaskView } from './TaskView.tsx'
-import { EmptyState, Notice, PageFrame, elapsed, progressOf, runStatusLabel, when } from './ui.tsx'
+import { AttemptLine, EmptyState, Notice, PageFrame, elapsed, progressOf, runStatusLabel, when } from './ui.tsx'
 
 /** Props of the runs tab. */
 export interface RunsViewProps {
@@ -100,6 +100,7 @@ export function RunsView({ t, locale, openSession, openTemplate, initialRunId }:
         onBack={() => { setSelected(undefined) }}
         openSession={openSession}
         openTemplate={openTemplate}
+        openRun={setSelected}
       />
     )
   }
@@ -232,6 +233,8 @@ export interface RunDetailViewProps {
   onBack: () => void
   openSession: (sessionId: string) => void
   openTemplate: (templateId: string) => void
+  /** Jump to another run — the one this run resumed, when it has one. */
+  openRun: (runId: string) => void
 }
 
 /** Loaded detail state. */
@@ -246,7 +249,7 @@ type DetailState =
  * @param props - run id and navigation callbacks.
  * @returns the detail view.
  */
-function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate }: RunDetailViewProps) {
+function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, openRun }: RunDetailViewProps) {
   const [detail, setDetail] = useState<IndexedRunView | undefined>(undefined)
   const [state, setState] = useState<DetailState>({ status: 'loading' })
   const [taskId, setTaskId] = useState<string | undefined>(undefined)
@@ -381,6 +384,21 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate }: 
             </button>
           </dd>
         </div>
+        {detail.resumedFrom === undefined ? null : (
+          <div>
+            <dt>{t('runs.resumedFrom')}</dt>
+            <dd>
+              <button
+                type="button"
+                className="dsh-pipeline-link dsh-pipeline-linkInline dsh-pipeline-mono"
+                title={t('runs.resumedFromHint')}
+                onClick={() => { openRun(detail.resumedFrom as string) }}
+              >
+                {detail.resumedFrom}
+              </button>
+            </dd>
+          </div>
+        )}
         {detail.containerSessionId === undefined ? null : (
           <div>
             <dt>{t('runs.container')}</dt>
@@ -440,7 +458,13 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate }: 
                       {task.title === undefined ? null : <span className="dsh-pipeline-ellipsis" title={task.title}>{task.title}</span>}
                     </button>
                   </td>
-                  <td><span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span></td>
+                  <td>
+                    <span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span>
+                    {task.restored === true
+                      ? <span className="dsh-pipeline-tag" data-restored="true" title={t('task.restoredHint')}>{t('task.restored')}</span>
+                      : null}
+                    <AttemptLine attempts={task.attempts} failure={task.failure} t={t} />
+                  </td>
                   <td>
                     <RuntimeCell
                       config={detail.config?.[task.id]}
@@ -522,9 +546,14 @@ function TaskOutput({ text }: { text: string }) {
  */
 export function runGraph(run: IndexedRunView, t: Translate): DagGraphTask[] {
   return run.tasks.map(task => {
-    // The state line already names the status, so the second line only adds the
-    // provider when the template picked one.
-    const subtitle = task.agent ?? (task.error === undefined ? undefined : t('task.status.failed'))
+    // The state line already names the status, so the second line only adds what
+    // the state cannot say: the attempt this node is on, or that its output was
+    // carried over rather than produced.
+    const subtitle = (task.attempts ?? 1) > 1
+      ? fill(t('task.attemptCountInferred'), { n: task.attempts ?? 1 })
+      : task.restored === true
+        ? t('task.restored')
+        : task.agent ?? (task.error === undefined ? undefined : t('task.status.failed'))
     return {
       id: task.id,
       title: task.id,
