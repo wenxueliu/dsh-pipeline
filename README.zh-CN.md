@@ -29,7 +29,7 @@ https://github.com/wenxueliu/dsh-pipeline
 然后：
 
 1. 点 **Install**。pnpm 拉取仓库并执行包的 `prepare` 脚本，由它构建出 `lib/`——所以这条路径不需要你手动构建。
-2. 如果对话框停在 **“…has install scripts that pnpm did not run”**，点 **Allow these scripts and retry**（允许这些脚本并重试）。pnpm 11 默认拦下构建脚本，等到你放行才执行；这是首次安装的预期一步，不是失败——放行结果会记在该 profile 里，之后再装不会重复询问。
+2. 如果对话框停在 **“…has install scripts that pnpm did not run”**，点 **Allow these scripts and retry**（允许这些脚本并重试）。pnpm 11 默认拦下构建脚本，等到你放行才执行；这是首次安装的预期一步，不是失败。放行是按那一个 commit 记的，所以**以后装新版本还会再问一次**，到时再放行即可。
 3. 点 **Enable now**（立即启用）——装完默认是未启用状态。
 4. **重启 `dsh web`**。浏览器 bundle 下次打开页面就会重新加载，但宿主那一半被进程缓存着，所以两个工具和它的宿主路由要等重启后才出现。
 
@@ -43,7 +43,7 @@ https://github.com/wenxueliu/dsh-pipeline
 dsh plugin --profile web add https://github.com/wenxueliu/dsh-pipeline
 ```
 
-被拦下的构建同样会中止这条命令，并打印出该写进 profile `pnpm-workspace.yaml` 中 `allowBuilds` 的确切键；照抄加上、再跑一次即可。要**原样照抄**——pnpm 是拿这个键去匹配它自己记录的 spec，而那个写法未必和你输入的一致。
+被拦下的构建同样会中止这条命令，pnpm 会打印出该写进 profile `pnpm-workspace.yaml` 中 `allowBuilds` 的确切键。请**原样照抄**——它写的是某个 commit 上那份下载下来的 tarball，形如 `dsh-pipeline@https://codeload.github.com/wenxueliu/dsh-pipeline/tar.gz/<sha>`，所以光写包名、写通配符、或写你输入的 `github:` 地址都匹配不上；每发一个新版本，都需要它自己的键。
 
 ### 开发：构建这份 checkout
 

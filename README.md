@@ -29,7 +29,7 @@ https://github.com/wenxueliu/dsh-pipeline
 Then:
 
 1. **Install**. pnpm fetches the repository and runs the package's `prepare` script, which builds `lib/` for you — this is why no manual build is needed.
-2. If the dialog stops with **"…has install scripts that pnpm did not run"**, click **Allow these scripts and retry**. pnpm 11 blocks build scripts until you allow them, and this is the expected stop on a first install, not a failure — the permission is saved in the profile, so later installs do not ask again.
+2. If the dialog stops with **"…has install scripts that pnpm did not run"**, click **Allow these scripts and retry**. pnpm 11 blocks build scripts until you allow them; this stop is expected on a first install, not a failure. The grant is recorded against that exact commit, so **installing a later version asks once more** — allow it again then.
 3. **Enable now** — the bundle is installed but switched off until you do.
 4. **Restart `dsh web`.** The browser bundle reloads on the next page load, but the host half is cached for the life of the process, so the two tools and its host routes only appear after a restart.
 
@@ -43,7 +43,7 @@ The same install from a terminal, using the profile you boot with (for `dsh web`
 dsh plugin --profile web add https://github.com/wenxueliu/dsh-pipeline
 ```
 
-A blocked build also stops this command, and it prints the exact key to add under `allowBuilds` in the profile's `pnpm-workspace.yaml`; add it and rerun. Use the key verbatim — pnpm matches it against the spec it recorded, which is not always written the way you typed it.
+A blocked build also stops this command, and pnpm prints the exact key to add under `allowBuilds` in the profile's `pnpm-workspace.yaml`. Copy it verbatim — it names the downloaded tarball at one commit, for example `dsh-pipeline@https://codeload.github.com/wenxueliu/dsh-pipeline/tar.gz/<sha>`, so a bare package name, a wildcard, or the `github:` spec you typed will not match, and a new release needs its own key.
 
 ### Work on it: build the checkout
 
