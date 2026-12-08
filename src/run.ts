@@ -190,6 +190,15 @@ export class DagRun {
   private readonly gates = new Map<string, OpenGate>()
   /** `taskId:round` of every gate already offered to whoever can settle it. */
   private readonly asked = new Set<string>()
+  /**
+   * Gates with a question currently in flight, keyed the same way as {@link asked}.
+   *
+   * Distinct from `asked` on purpose. `asked` is "do not offer this gate again",
+   * which has to survive the answer. This is "someone is looking at a card right
+   * now", which stops being true the moment the card is answered or dismissed —
+   * and a gate nobody is looking at is exactly the one a tool call may settle.
+   */
+  private readonly presenting = new Set<string>()
   /** Feedback a returned task has not yet been given, keyed by the task to redo. */
   private readonly briefs = new Map<string, ReworkBrief>()
 
@@ -231,6 +240,18 @@ export class DagRun {
    */
   openGates(): OpenGate[] {
     return this.states.filter(state => state.status === 'awaiting_human').map(state => this.gateOf(state))
+  }
+
+  /**
+   * Which of this run's gates are already on screen.
+   *
+   * `asked` is the scheduler's own record of "a card was opened for this gate in
+   * this round", which is the only place that fact exists: the ask is fired from
+   * here, so a tool call reading the projection afterwards cannot know it.
+   * @returns the `taskId:round` keys that have been presented.
+   */
+  presentedGates(): ReadonlySet<string> {
+    return this.presenting
   }
 
   /**
@@ -356,13 +377,20 @@ export class DagRun {
       const key = `${gate.taskId}:${String(gate.round)}`
       if (this.asked.has(key)) continue
       this.asked.add(key)
+      this.presenting.add(key)
       void ask(gate).then(decision => {
+        // The card is gone now, whatever the answer was: an unanswered one leaves
+        // the gate open for the tool path rather than claiming a reader is there.
+        this.presenting.delete(key)
         // The gate may have been settled from the outside (or aborted) while the
         // question was open; `settle` is what makes that harmless.
         if (decision === undefined) return
         if (decision.action === 'approve') this.settle(gate.taskId, decision)
         else this.settle(gate.taskId, { action: 'return', target: decision.target, feedback: decision.feedback })
-      }, () => undefined)
+      }, error => {
+        this.presenting.delete(key)
+        throw error
+      })
     }
   }
 

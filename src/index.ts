@@ -1016,7 +1016,7 @@ export class PipelineService extends Service {
    */
   listRuns(agent: Agent): RunView[] {
     const state = this.projection.stateOf(agent.session)
-    return [...state.runs].reverse().map(run => withLiveness(run, this.live.has(run.runId)))
+    return [...state.runs].reverse().map(run => withPresentedGates(withLiveness(run, this.live.has(run.runId)), this.live.get(run.runId)?.dag))
   }
 
   /**
@@ -1227,7 +1227,7 @@ export class PipelineService extends Service {
   private runView(session: Session, runId: string): RunView {
     const run = this.projection.stateOf(session).runs.find(item => item.runId === runId)
     if (run === undefined) throw new PipelineError(`unknown pipeline run "${runId}"`, 'PIPELINE_RUN_NOT_FOUND')
-    return withLiveness(run, this.live.has(runId))
+    return withPresentedGates(withLiveness(run, this.live.has(runId)), this.live.get(runId)?.dag)
   }
 
   /**
@@ -1611,6 +1611,28 @@ function retryRecord(retries: ReadonlyMap<string, ResolvedRetry>): Record<string
  * @param live - whether a scheduler for it exists in this process.
  * @returns the run view, status corrected.
  */
+/**
+ * Mark which gates already have a card in front of the person.
+ *
+ * The projection can say a gate is open but not whether anyone has been asked,
+ * because that is a fact about this process. The scheduler knows, so the view
+ * asks it — this is what lets a `get` tell the model "the card is already on
+ * screen, do not ask again" instead of leaving it to guess.
+ * @param run - the run to annotate.
+ * @param dag - its live scheduler, when this process still owns it.
+ * @returns the run with `presented` set on every gate that has a card.
+ */
+function withPresentedGates(run: RunView, dag: { presentedGates(): ReadonlySet<string> } | undefined): RunView {
+  if (dag === undefined || run.gates === undefined || run.gates.length === 0) return run
+  const presented = dag.presentedGates()
+  return {
+    ...run,
+    gates: run.gates.map(gate => presented.has(`${gate.taskId}:${String(gate.round)}`)
+      ? { ...gate, presented: true }
+      : gate),
+  }
+}
+
 function withLiveness(run: ProjectedRun, live: boolean): RunView {
   if (run.status !== 'running') return run
   // A gate outranks the liveness check. A parked run has no scheduler in this

@@ -953,12 +953,21 @@
   height: 26px;
 }
 
+/* The mini graph is a shape, not a surface: `fill-l*` resolve to a near-black
+   ink in this theme, which turned every node into a solid block. An unfilled
+   rect with a light wash and a border reads as "a node" at 12×16px, which is the
+   only thing this preview has room to say. */
 .dsh-pipeline-miniNode {
-  fill: var(--dsw-alias-fill-l2);
+  fill: var(--dsw-alias-bg-layer-1, transparent);
+  fill-opacity: 0.9;
   stroke: var(--dsw-alias-border-l2);
 }
 
-.dsh-pipeline-miniNode[data-linked='true'] { fill: var(--dsw-alias-fill-l1); }
+.dsh-pipeline-miniNode[data-linked='true'] {
+  fill: var(--dsw-alias-state-business-primary);
+  fill-opacity: 0.14;
+  stroke: var(--dsw-alias-state-business-primary);
+}
 
 .dsh-pipeline-facts {
   display: grid;

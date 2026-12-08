@@ -97,6 +97,15 @@ export type GateView = {
   round: number
   /** Where the work may be sent back to: the task itself and its ancestors, nearest first. */
   targets: string[]
+  /**
+   * Whether a decision card is already in front of the person for this gate.
+   *
+   * A gate is opened by the scheduler, not by the tool call that discovers it, so
+   * a `get` can find a gate whose card is already on screen. Without this flag the
+   * model has no way to tell "nobody has been asked" from "the person is looking
+   * at it right now", and asking again would replace the card it cannot see.
+   */
+  presented?: boolean | undefined
 }
 
 /** One immutable template version. */

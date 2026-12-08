@@ -67,6 +67,8 @@ export interface GateView {
   round: number
   /** Where the work may be sent back to: the task itself and its ancestors. */
   targets: string[]
+  /** Whether a decision card is already in front of the person. */
+  presented?: boolean
 }
 
 /** One projected run. */
@@ -405,6 +407,9 @@ function readGates(value: unknown): GateView[] {
       round,
       targets: strings(entry.targets),
       ...title === undefined ? {} : { title },
+      // Only ever `true`: the field means "a card is showing", and an absent one
+      // means "it is not", so nothing has to be spelled out for the common case.
+      ...entry.presented === true ? { presented: true } : {},
     })
   }
   return gates

@@ -80,7 +80,7 @@ interface Mounted {
  * Mount the whole plugin over an echo adapter.
  * @returns the mounted services plus the recorded model requests.
  */
-async function mount(): Promise<Mounted> {
+async function mount(options: { questions?: boolean } = {}): Promise<Mounted> {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-pipeline-gate-'))
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
@@ -102,6 +102,13 @@ async function mount(): Promise<Mounted> {
     sessionId: brandString<SessionId>(`gate-root-${Math.random().toString(36).slice(2)}`),
     agentOptions: { provider: 'scripted', model: 'scripted' },
   })
+  if (options.questions === true) {
+    // A seam that accepts every card and then never answers: this is what "the
+    // person has the card in front of them" looks like to the scheduler.
+    ctx.provide('userQuestions', {
+      ask: () => new Promise(() => undefined),
+    } as never)
+  }
   await ctx.plugin(PipelineService, {
     defaultProvider: 'local',
     maxConcurrentTasks: 4,
@@ -360,6 +367,38 @@ describe('a run parked at a gate after a restart', () => {
       const finished = await waitForSettled(service, root, started.runId)
       expect(finished.status).toBe('succeeded')
       expect(finished.tasks.find(task => task.id === 'implementation')?.status).toBe('done')
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+})
+
+describe('a gate a card is already showing', () => {
+  it('says so in the view, so a poll cannot turn into a second question', async () => {
+    const { root, service, dispose } = await mount({ questions: true })
+    try {
+      const template = await service.createTemplate({ name: 'design-chain', tasks: designChain() })
+      const started = await service.startRun(root, { templateId: template.id })
+      const waiting = await waitForGate(service, root, started.runId)
+      // The seam took the question and has not answered it, so the card is up.
+      // Without the flag a `get` would look exactly like "nobody has been asked",
+      // and the model would ask again — which is what replaced the card during
+      // the live run.
+      expect(waiting.gates?.[0]?.presented).toBe(true)
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+
+  it('stops saying so once no card could be shown', async () => {
+    // No seam at all: the gate is open and nobody is looking at it, which is the
+    // one case where the model is expected to relay the decision itself.
+    const { root, service, dispose } = await mount()
+    try {
+      const template = await service.createTemplate({ name: 'design-chain', tasks: designChain() })
+      const started = await service.startRun(root, { templateId: template.id })
+      const waiting = await waitForGate(service, root, started.runId)
+      expect(waiting.gates?.[0]?.presented).toBeUndefined()
     } finally {
       await dispose()
     }
