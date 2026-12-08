@@ -1109,3 +1109,38 @@ describe('the owner on a template', () => {
     expect(document.tasks[1]?.owner).toBeUndefined()
   })
 })
+
+describe('the owner column in the template task table', () => {
+  const owned: TemplateSummaryView = {
+    id: 'tpl-tbl',
+    name: 'owned-table',
+    currentVersion: 1,
+    versions: [{
+      version: 1,
+      tasks: [
+        { id: 'design', do: 'Write the design', dependsOn: [], owner: '张三' },
+        { id: 'build', do: 'Build it', dependsOn: ['design'] },
+      ],
+    }],
+  }
+
+  it('names each owner and states the absence rather than leaving a blank cell', async () => {
+    catalog.fetchTemplates.mockResolvedValue([owned])
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template: owned,
+      runs: [],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+    })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    await act(async () => {
+      (container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    const text = container.textContent ?? ''
+    expect(text).toContain('张三')
+    // An unowned node says so: a blank cell reads as a failed load.
+    expect(text).toContain(en['task.ownerUnset'])
+  })
+})

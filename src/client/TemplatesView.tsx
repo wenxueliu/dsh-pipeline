@@ -401,6 +401,7 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
             <thead>
               <tr>
                 <th scope="col">ID</th>
+                <th scope="col">{t('task.owner')}</th>
                 <th scope="col">{t('dag.dependsOn')}</th>
                 <th scope="col">{t('task.output')}</th>
               </tr>
@@ -409,6 +410,11 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
               {(selectedVersion?.tasks ?? []).map(task => (
                 <tr key={task.id}>
                   <td className="dsh-pipeline-mono">{task.id}</td>
+                  <td>
+                    {task.owner === undefined
+                      ? <span className="dsh-pipeline-configUnset" title={t('task.ownerHint')}>{t('task.ownerUnset')}</span>
+                      : <span title={t('task.ownerHint')}>{task.owner}</span>}
+                  </td>
                   <td>{task.dependsOn.length === 0 ? '—' : task.dependsOn.join(', ')}</td>
                   <td className="dsh-pipeline-cellText">
                     {task.output ?? task.do}

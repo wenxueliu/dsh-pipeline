@@ -29,28 +29,21 @@ https://github.com/wenxueliu/dsh-pipeline
 然后：
 
 1. 点 **Install**。pnpm 拉取仓库并执行包的 `prepare` 脚本，由它构建出 `lib/`——所以这条路径不需要你手动构建。
-2. 如果对话框停在 **“…has install scripts that pnpm did not run”**，点 **Allow these scripts and retry**（允许这些脚本并重试）。pnpm 11 默认拦下构建脚本，等到你放行才执行；这是预期中的一步，不是失败。若想一次放行、以后安装都不再问，先往该 profile 的 `pnpm-workspace.yaml` 写入下面这一项，再跳过本步：
-
-   ```yaml
-   allowBuilds:
-     'dsh-pipeline@https://github.com/wenxueliu/dsh-pipeline': true
-   ```
-
-   不带 commit 哈希的那一版跨版本一直有效；pnpm 提示的那版带哈希，每装一个新版本都得改一次。
+2. 如果对话框停在 **“…has install scripts that pnpm did not run”**，点 **Allow these scripts and retry**（允许这些脚本并重试）。pnpm 11 默认拦下构建脚本，等到你放行才执行；这是首次安装的预期一步，不是失败——放行结果会记在该 profile 里，之后再装不会重复询问。
 3. 点 **Enable now**（立即启用）——装完默认是未启用状态。
-4. **重启 `dsh web`**。浏览器 bundle 下次打开页面就会重新加载，但宿主那一半被进程缓存着，所以两个工具和 `/api/dsh-pipeline` 路由要等重启后才出现。
+4. **重启 `dsh web`**。浏览器 bundle 下次打开页面就会重新加载，但宿主那一半被进程缓存着，所以两个工具和它的宿主路由要等重启后才出现。
 
 然后确认它加载了：对智能体说 **“列出流水线”**，它会用 `pipeline_template` 的 `action: "list"` 查一次，返回空目录。侧栏里也会出现 **Pipelines**（流水线）入口。
 
 > **不要用包名安装。** npm 上的 `dsh-pipeline` 是另一个无关的包（做的是 “deal stages and forecasts”），`pnpm add dsh-pipeline` 装到的是别人的代码。请用 Git 地址或本地目录。
 
-喜欢命令行的话，同一条安装用启动插件时所用的那个 profile（`dsh web` 用的是 `web`）：
+喜欢命令行的话，用启动插件时所用的那个 profile（`dsh web` 用的是 `web`）：
 
 ```sh
 dsh plugin --profile web add https://github.com/wenxueliu/dsh-pipeline
 ```
 
-pnpm 拒绝执行脚本时，它会打印同样的提示和那个确切的 `allowBuilds` 键；加上键再跑一次即可。改用本地目录安装则会记成 `link:`，不需要构建脚本，但 `lib/` 必须已经存在——见下一节。
+被拦下的构建同样会中止这条命令，并打印出该写进 profile `pnpm-workspace.yaml` 中 `allowBuilds` 的确切键；照抄加上、再跑一次即可。要**原样照抄**——pnpm 是拿这个键去匹配它自己记录的 spec，而那个写法未必和你输入的一致。
 
 ### 开发：构建这份 checkout
 

@@ -29,28 +29,21 @@ https://github.com/wenxueliu/dsh-pipeline
 Then:
 
 1. **Install**. pnpm fetches the repository and runs the package's `prepare` script, which builds `lib/` for you — this is why no manual build is needed.
-2. If the dialog stops with **"…has install scripts that pnpm did not run"**, click **Allow these scripts and retry**. pnpm 11 blocks build scripts until you allow them, and this is the expected stop, not a failure. If you would rather allow it once for all future installs, put the key in the profile's `pnpm-workspace.yaml` before installing, then skip this step:
-
-   ```yaml
-   allowBuilds:
-     'dsh-pipeline@https://github.com/wenxueliu/dsh-pipeline': true
-   ```
-
-   Without the commit hash the key keeps working across releases; with a hash (what pnpm suggests) you must update it after every version you install.
+2. If the dialog stops with **"…has install scripts that pnpm did not run"**, click **Allow these scripts and retry**. pnpm 11 blocks build scripts until you allow them, and this is the expected stop on a first install, not a failure — the permission is saved in the profile, so later installs do not ask again.
 3. **Enable now** — the bundle is installed but switched off until you do.
-4. **Restart `dsh web`.** The browser bundle reloads on the next page load, but the host half is cached for the life of the process, so the two tools and the `/api/dsh-pipeline` routes only appear after a restart.
+4. **Restart `dsh web`.** The browser bundle reloads on the next page load, but the host half is cached for the life of the process, so the two tools and its host routes only appear after a restart.
 
 Then check it loaded: ask the agent **"list the pipelines"**. It calls `pipeline_template` with `action: "list"` and returns an empty catalog. A **Pipelines** entry also appears in the sidebar.
 
 > Do **not** install by package name. The `dsh-pipeline` name on npm belongs to an unrelated package ("deal stages and forecasts"), so `pnpm add dsh-pipeline` installs someone else's code. Use the Git address or a local directory.
 
-The same install from a terminal, if you prefer, using the profile you boot with (for `dsh web` that is `web`):
+The same install from a terminal, using the profile you boot with (for `dsh web` that is `web`):
 
 ```sh
 dsh plugin --profile web add https://github.com/wenxueliu/dsh-pipeline
 ```
 
-That prints the same blocked-build message and the exact `allowBuilds` key when pnpm refuses the script; add the key and rerun. Installing from a local directory instead is a `link:`, which needs no build script but does need `lib/` to exist already — see below.
+A blocked build also stops this command, and it prints the exact key to add under `allowBuilds` in the profile's `pnpm-workspace.yaml`; add it and rerun. Use the key verbatim — pnpm matches it against the spec it recorded, which is not always written the way you typed it.
 
 ### Work on it: build the checkout
 
