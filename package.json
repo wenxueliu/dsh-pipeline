@@ -48,6 +48,7 @@
     "dsh": ">=0.2.2-rc.3 <0.3.0"
   },
   "scripts": {
+    "prepare": "pnpm build",
     "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json",
     "test": "vitest run"

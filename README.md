@@ -12,21 +12,63 @@ Execution is what differs. harness_framework launches Codex or Claude Code over 
 
 ## Install
 
-`lib/` is a build artifact and is not tracked, so build the package first (and again after pulling changes):
+There are two audiences, and the steps differ. **Using the plugin** needs no checkout and no `pnpm install`: you add the bundle to your profile from the plugin entry in the Web UI or one `dsh plugin` command. **Working on the plugin** means building this repository, which the [Development](#development) section covers.
+
+Either way the bundle patch adds two rows: `pipeline` (the `ctx.pipelines` service) and `pipeline-tools` (the two model-facing tools). Requires a released `dsh >= 0.2.2-rc.3 < 0.3.0`.
+
+### Use it: install through the plugin entry
+
+Open `dsh web` and select **Plugins** in the sidebar. **Add plugin** opens a dialog that takes a package name, a Git repository, or a local directory.
+
+Paste this Git address:
+
+```text
+https://github.com/wenxueliu/dsh-pipeline
+```
+
+Then:
+
+1. **Install**. pnpm fetches the repository and runs the package's `prepare` script, which builds `lib/` for you — this is why no manual build is needed.
+2. If the dialog stops with **"…has install scripts that pnpm did not run"**, click **Allow these scripts and retry**. pnpm 11 blocks build scripts until you allow them, and this is the expected stop, not a failure. If you would rather allow it once for all future installs, put the key in the profile's `pnpm-workspace.yaml` before installing, then skip this step:
+
+   ```yaml
+   allowBuilds:
+     'dsh-pipeline@https://github.com/wenxueliu/dsh-pipeline': true
+   ```
+
+   Without the commit hash the key keeps working across releases; with a hash (what pnpm suggests) you must update it after every version you install.
+3. **Enable now** — the bundle is installed but switched off until you do.
+4. **Restart `dsh web`.** The browser bundle reloads on the next page load, but the host half is cached for the life of the process, so the two tools and the `/api/dsh-pipeline` routes only appear after a restart.
+
+Then check it loaded: ask the agent **"list the pipelines"**. It calls `pipeline_template` with `action: "list"` and returns an empty catalog. A **Pipelines** entry also appears in the sidebar.
+
+> Do **not** install by package name. The `dsh-pipeline` name on npm belongs to an unrelated package ("deal stages and forecasts"), so `pnpm add dsh-pipeline` installs someone else's code. Use the Git address or a local directory.
+
+The same install from a terminal, if you prefer, using the profile you boot with (for `dsh web` that is `web`):
+
+```sh
+dsh plugin --profile web add https://github.com/wenxueliu/dsh-pipeline
+```
+
+That prints the same blocked-build message and the exact `allowBuilds` key when pnpm refuses the script; add the key and rerun. Installing from a local directory instead is a `link:`, which needs no build script but does need `lib/` to exist already — see below.
+
+### Work on it: build the checkout
+
+`lib/` is a build artifact and is not tracked. Working on the plugin costs two commands (and a rebuild after pulling):
 
 ```sh
 pnpm install
 pnpm build
 ```
 
-Then add it to a profile:
+Then point a profile at the checkout:
 
 ```sh
 cd services/deepseek-harness
 pnpm dsh plugin --profile <profile> add ../dsh-pipeline
 ```
 
-The bundle patch adds two rows: `pipeline` (the `ctx.pipelines` service) and `pipeline-tools` (the two model-facing tools). Requires a released `dsh >= 0.2.2-rc.3 < 0.3.0`.
+That records a `link:` dependency, so the profile loads the checkout in place and picks up a rebuild on the next restart without reinstalling. The trade-off is that `lib/` must exist before the profile boots: a Git install that skips `prepare` — or a checkout you never built — leaves a package whose entry points are missing, and the profile reports a module-not-found for it.
 
 ## Using it
 

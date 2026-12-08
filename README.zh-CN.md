@@ -12,21 +12,63 @@ dsh-pipeline 是 [harness_framework](https://github.com/wenxueliu/harness_framew
 
 ## 安装
 
-`lib/` 是构建产物，不纳入版本控制，因此安装前先构建（拉取更新后也要重新构建）：
+这里有两类人，步骤并不相同。**使用插件**不需要 clone 仓库、也不需要 `pnpm install`：在 Web UI 的插件入口点几下，或者一条 `dsh plugin` 命令即可。**开发这个插件**才需要构建本仓库，见[开发](#开发)一节。
+
+两种方式下，bundle patch 都会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pipeline-tools`（两个面向模型的工具）。需要已发布的 `dsh >= 0.2.2-rc.3 < 0.3.0`。
+
+### 使用：从插件入口安装
+
+打开 `dsh web`，在左侧栏点 **Plugins**。**Add plugin**（添加插件）弹出的对话框接受包名、Git 仓库地址或本地目录。
+
+把下面这个 Git 地址贴进去：
+
+```text
+https://github.com/wenxueliu/dsh-pipeline
+```
+
+然后：
+
+1. 点 **Install**。pnpm 拉取仓库并执行包的 `prepare` 脚本，由它构建出 `lib/`——所以这条路径不需要你手动构建。
+2. 如果对话框停在 **“…has install scripts that pnpm did not run”**，点 **Allow these scripts and retry**（允许这些脚本并重试）。pnpm 11 默认拦下构建脚本，等到你放行才执行；这是预期中的一步，不是失败。若想一次放行、以后安装都不再问，先往该 profile 的 `pnpm-workspace.yaml` 写入下面这一项，再跳过本步：
+
+   ```yaml
+   allowBuilds:
+     'dsh-pipeline@https://github.com/wenxueliu/dsh-pipeline': true
+   ```
+
+   不带 commit 哈希的那一版跨版本一直有效；pnpm 提示的那版带哈希，每装一个新版本都得改一次。
+3. 点 **Enable now**（立即启用）——装完默认是未启用状态。
+4. **重启 `dsh web`**。浏览器 bundle 下次打开页面就会重新加载，但宿主那一半被进程缓存着，所以两个工具和 `/api/dsh-pipeline` 路由要等重启后才出现。
+
+然后确认它加载了：对智能体说 **“列出流水线”**，它会用 `pipeline_template` 的 `action: "list"` 查一次，返回空目录。侧栏里也会出现 **Pipelines**（流水线）入口。
+
+> **不要用包名安装。** npm 上的 `dsh-pipeline` 是另一个无关的包（做的是 “deal stages and forecasts”），`pnpm add dsh-pipeline` 装到的是别人的代码。请用 Git 地址或本地目录。
+
+喜欢命令行的话，同一条安装用启动插件时所用的那个 profile（`dsh web` 用的是 `web`）：
+
+```sh
+dsh plugin --profile web add https://github.com/wenxueliu/dsh-pipeline
+```
+
+pnpm 拒绝执行脚本时，它会打印同样的提示和那个确切的 `allowBuilds` 键；加上键再跑一次即可。改用本地目录安装则会记成 `link:`，不需要构建脚本，但 `lib/` 必须已经存在——见下一节。
+
+### 开发：构建这份 checkout
+
+`lib/` 是构建产物，不纳入版本控制。开发这个插件只需要两条命令（拉取更新后再来一遍）：
 
 ```sh
 pnpm install
 pnpm build
 ```
 
-然后把它加入某个 profile：
+再把某个 profile 指过来：
 
 ```sh
 cd services/deepseek-harness
 pnpm dsh plugin --profile <profile> add ../dsh-pipeline
 ```
 
-bundle patch 会插入两行：`pipeline`（即 `ctx.pipelines` 服务）和 `pipeline-tools`（两个面向模型的工具）。需要已发布的 `dsh >= 0.2.2-rc.3 < 0.3.0`。
+这会记成 `link:` 依赖，profile 就地加载这份 checkout，重新构建后重启即生效、无需重装。代价是 `lib/` 必须在 profile 启动之前就存在：跳过 `prepare` 的 Git 安装，或者一份从没构建过的 checkout，留下的包是没有入口文件的，profile 会报找不到模块。
 
 ## 怎么用
 
