@@ -93,6 +93,14 @@ export function TaskView({
           <dt>{t('runs.colStatus')}</dt>
           <dd><span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span></dd>
         </div>
+        <div>
+          <dt>{t('task.owner')}</dt>
+          <dd>
+            {task.owner === undefined
+              ? <span className="dsh-pipeline-configUnset" title={t('task.ownerHint')}>{t('task.ownerUnset')}</span>
+              : <span title={t('task.ownerHint')}>{task.owner}</span>}
+          </dd>
+        </div>
         {(task.round ?? 1) > 1 ? (
           <div>
             <dt>{t('task.roundLabel')}</dt>

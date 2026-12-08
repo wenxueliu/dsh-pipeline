@@ -89,6 +89,14 @@ The adoption is only sound when the inputs are identical, so a resume refuses a 
 Nothing resumes automatically. A restart still closes a `running` row as `aborted` with its unfinished tasks `skipped`; whether to spend the money again is a decision for a person or the agent, not a side effect of starting the host.
 
 
+## Who owns a node
+
+Every node may declare an `owner`: free text naming the person, role, or team accountable for it, at most 30 characters. The host stores it verbatim — it is never resolved against a user directory, never interpreted, and never passed to the task's child agent, because it is a fact for readers rather than an input to the work.
+
+It shows everywhere a node is read: on the DAG node, in the run detail's task table, in the task detail, in the version diff (setting, changing, or dropping an owner is a change), and in the copyable configuration document. The approval card names it too, because "whose work am I approving" is the first thing a reviewer asks.
+
+An undeclared owner is stated as such rather than left blank: a missing line reads as a failed load, while "No owner declared" reads as a decision the author did not make.
+
 ## Human gates and sending work back
 
 A task may declare `human: true`. It still runs in its own child Session — the gate is not a pause inside a task, it is a hold in front of its dependents. When it finishes, the run stops there: the task reads **Awaiting you**, its output is already recorded, and every task after it stays **Pending**. Nothing is executing, so the gate holds no concurrency slot, no model call, and no attempt, and the wait costs nothing however long it lasts.

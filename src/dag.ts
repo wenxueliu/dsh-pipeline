@@ -72,7 +72,7 @@ export interface DagLayout {
 export const DEFAULT_LAYOUT: DagLayoutOptions = {
   direction: 'LR',
   nodeWidth: 184,
-  nodeHeight: 72,
+  nodeHeight: 84,
   levelGap: 104,
   orderGap: 36,
 }

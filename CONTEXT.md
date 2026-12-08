@@ -38,6 +38,12 @@ _Avoid_: prerequisite, blocker
 The fresh Session created to execute one task. It sees none of the conversation and receives only its instruction, the run parameters, and its upstream tasks' outputs.
 _Avoid_: subagent, worker, agent
 
+**Task owner**:
+Who is accountable for one node, as the template author wrote it — a name, a
+role, a team. Stored verbatim, at most 30 characters, never interpreted by the
+host and never sent to the task's child agent.
+_Avoid_: assignee, responsible, reviewer (that is the person settling a gate)
+
 **Human gate**:
 A property of one task: its work still runs, but the run does not continue past
 it until a person approves the output or sends the work back. Absent means the

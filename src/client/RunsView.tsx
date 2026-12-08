@@ -473,6 +473,9 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
                       <span className="dsh-pipeline-mono">{task.id}</span>
                       {task.title === undefined ? null : <span className="dsh-pipeline-ellipsis" title={task.title}>{task.title}</span>}
                     </button>
+                    {task.owner === undefined
+                      ? null
+                      : <span className="dsh-pipeline-owner" title={t('task.ownerHint')}>{task.owner}</span>}
                   </td>
                   <td>
                     <span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span>
@@ -619,6 +622,7 @@ export function runGraph(run: IndexedRunView, t: Translate): DagGraphTask[] {
       detail: task.error ?? task.output,
       instruction: task.title,
       ...task.round === undefined ? {} : { round: task.round },
+      ...task.owner === undefined ? {} : { owner: task.owner },
     }
   })
 }

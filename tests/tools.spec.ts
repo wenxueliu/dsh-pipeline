@@ -499,6 +499,29 @@ describe('pipeline_run', () => {
     expect(authored.tasks[1]?.human).toBeUndefined()
   })
 
+  it('carries an authored owner into the created template, and never invents one', async () => {
+    const { tools } = harness()
+    drafts.set('owned', { violations: [], warnings: [], markdown: '# Owned', target: { version: 1 } })
+    answer = { id: 'pipeline-template-review', selected: ['Create'] }
+    await templateTool(tools).execute({
+      action: 'create',
+      name: 'owned',
+      tasks: [
+        { id: 'design', do: 'Write the design', owner: '张三 / 架构组' },
+        { id: 'build', do: 'Build it', depends_on: ['design'] },
+      ],
+    }, exec)
+    // The last create is this test's: two tools are registered per harness, so an
+    // earlier one in the module-level array may still be there.
+    expect(creates.length).toBeGreaterThan(0)
+    const authored = creates.at(-1) as unknown as { tasks: { id: string; owner?: string }[] }
+    // The tool layer is the only bridge between the model's snake_case arguments
+    // and the domain type, so a field missing from the mapping is dropped
+    // silently — which is exactly how this one shipped un-mapped at first.
+    expect(authored.tasks[0]?.owner).toBe('张三 / 架构组')
+    expect(authored.tasks[1]?.owner).toBeUndefined()
+  })
+
   it('resumes with the parameters it was given', async () => {
     const { tools } = harness()
     await runTool(tools).execute(

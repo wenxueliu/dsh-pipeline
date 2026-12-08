@@ -42,6 +42,11 @@ export type TaskDefinition = {
   /** Retry policy for this task; overrides the version's shared policy. */
   retry?: RetryPolicyView | undefined
   /**
+   * Who is accountable for this node, as the author wrote it: a name, a role, a
+   * team. Free text, at most 30 characters, never interpreted by the host.
+   */
+  owner?: string | undefined
+  /**
    * Whether this task opens a human gate: its work still runs, but the run does
    * not continue past it until a person approves, or sends the work back to an
    * upstream task. Absent means the node releases its dependents by itself.
@@ -172,6 +177,8 @@ export type TaskView = {
   round?: number | undefined
   /** Whether this task opens a human gate. */
   human?: boolean | undefined
+  /** Who is accountable for this task, as the template declared it. */
+  owner?: string | undefined
 }
 
 /** One run as read back from the session log. */

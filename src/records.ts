@@ -101,6 +101,8 @@ export const taskRecordSchema = z.object({
   round: z.number().int().positive().optional(),
   /** Whether the task opens a human gate; written with the initial `pending` row. */
   human: z.boolean().optional(),
+  /** Who is accountable for the task; written with the initial `pending` row. */
+  owner: z.string().min(1).max(30).optional(),
 })
 
 /**

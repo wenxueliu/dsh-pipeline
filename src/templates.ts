@@ -31,6 +31,11 @@ export const taskDefinitionSchema = z.object({
   agentPreset: z.string().trim().min(1).max(80).optional(),
   output: z.string().trim().min(1).max(400).optional(),
   retry: retryPolicySchema.optional(),
+  /**
+   * Who is accountable for this node. Free text the author chooses — a name, a
+   * role, a team — so it is validated for length only, never for format.
+   */
+  owner: z.string().trim().min(1).max(30).optional(),
   /** Opens a human gate: the run stops here until a person approves or sends work back. */
   human: z.boolean().optional(),
 }).strict()
@@ -84,12 +89,12 @@ export type TemplateVersion = z.infer<typeof templateVersionSchema>
 /** The template catalog domain. */
 export const templatesDomain = defineDomain({
   name: 'dsh_pipeline_templates',
-  // 5: a task may declare `human`, opening a gate in front of its dependents.
-  version: 5,
+  // 6: a task may declare `owner`, the person accountable for it.
+  version: 6,
   // v1 rows lack `defaults` and the new task fields; v1/v2 lack the lifecycle
-  // fields, v3 the retry policy, v4 the human gate. All of them are optional, so
-  // older rows stay readable unchanged.
-  compatibleVersions: [1, 2, 3, 4],
+  // fields, v3 the retry policy, v4 the human gate, v5 the task owner. All of
+  // them are optional, so older rows stay readable unchanged.
+  compatibleVersions: [1, 2, 3, 4, 5],
   tables: { templates: domainTable<string, TemplateRecord>(templateRecordSchema) },
 })
 

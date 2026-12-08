@@ -652,6 +652,22 @@
   font-weight: 600;
 }
 
+/* The accountable person is metadata, not state: muted, and never competing with
+   the title or the status line for attention. */
+.dsh-pipeline-owner {
+  display: inline-block;
+  margin-left: 6px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.dsh-pipeline-dagOwner {
+  fill: var(--dsw-alias-label-quaternary);
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  font-size: 9px;
+}
+
 .dsh-pipeline-dagEmpty {
   margin: 0;
   padding: 24px;

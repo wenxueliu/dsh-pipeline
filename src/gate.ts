@@ -127,6 +127,9 @@ export async function askGateDecision(
 function renderGateDetail(gate: OpenGate, titles: ReadonlyMap<string, string>): string {
   const title = titles.get(gate.taskId) ?? gate.taskId
   const lines = [`# ${title}`, `\`${gate.taskId}\` finished${gate.round > 1 ? ` round ${String(gate.round)}` : ''} and its dependents have not started.`]
+  // Named before the output: "whose work am I approving" is the first question a
+  // reviewer asks, and an unowned node says so rather than staying silent.
+  lines.push('', gate.owner === undefined ? '**Owner.** not declared' : `**Owner.** ${gate.owner}`)
   lines.push('')
   if (gate.output.trim() === '') {
     lines.push('_The task recorded no output._')

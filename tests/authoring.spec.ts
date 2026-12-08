@@ -162,9 +162,19 @@ describe('renderDraftMarkdown', () => {
 
   it('renders one table row per task, with its edges and output', () => {
     const markdown = renderDraftMarkdown(draft(), { version: 1 })
-    expect(markdown).toContain('| 1 | `research`: Research the topic and list findings | — |')
-    expect(markdown).toContain('| 2 | `draft`: Write 800 words from the notes | `research` |')
+    // Owner is its own column, and an undeclared one reads as a dash rather than
+    // as an empty cell a reader would have to interpret.
+    expect(markdown).toContain('| 1 | `research`: Research the topic and list findings | — | — |')
+    expect(markdown).toContain('| 2 | `draft`: Write 800 words from the notes | — | `research` |')
     expect(markdown).toContain('`research` → `draft`')
+  })
+
+  it('names the owner a task declares', () => {
+    const markdown = renderDraftMarkdown({
+      name: 'x',
+      tasks: [{ id: 'a', do: 'review it', owner: '张三 / 架构组' }],
+    }, { version: 1 })
+    expect(markdown).toContain('| `a`: review it | 张三 / 架构组 |')
   })
 
   it('keeps a pipe in task text from splitting the row', () => {

@@ -63,6 +63,8 @@ export interface DiffTask {
   retry?: DiffRetry | undefined
   /** Whether the task opens a human gate. */
   human?: boolean | undefined
+  /** Who is accountable for the task. */
+  owner?: string | undefined
 }
 
 /** One version, as the diff needs to see it. */
@@ -80,7 +82,7 @@ export interface DiffVersion {
 }
 
 /** Task fields compared when a task exists in both versions. */
-const TASK_FIELDS = ['do', 'depends_on', 'agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'output', 'retry', 'human'] as const
+const TASK_FIELDS = ['do', 'depends_on', 'agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'output', 'retry', 'human', 'owner'] as const
 /** Version-level fields compared when both versions declare defaults. */
 const DEFAULT_FIELDS = ['provider', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'retry'] as const
 
@@ -104,6 +106,7 @@ function taskFields(task: DiffTask): Record<string, string> {
     // Spelled out rather than left blank: "no gate" is a decision an author made
     // by omission, and a diff that shows nothing would hide a gate being removed.
     human: task.human === true ? 'yes' : 'no',
+    owner: task.owner ?? '',
   }
 }
 

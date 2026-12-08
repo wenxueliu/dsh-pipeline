@@ -277,3 +277,25 @@ describe('the run state a view should draw', () => {
     expect(gatesOf(gated('done'))).toEqual([])
   })
 })
+
+describe('the owner on the wire', () => {
+  it('reads a declared owner from a projected task and ignores a blank one', () => {
+    const view = readPipelineView({
+      runs: [{
+        runId: 'run-1',
+        templateId: 'tpl-1',
+        templateVersion: 1,
+        status: 'running',
+        startedAt: 1,
+        tasks: [
+          { id: 'a', status: 'done', depends_on: [], owner: '张三' },
+          { id: 'b', status: 'pending', depends_on: ['a'], owner: '   ' },
+        ],
+      }],
+    })
+    expect(view?.runs[0]?.tasks[0]?.owner).toBe('张三')
+    // Whitespace is not a person: an all-blank owner reads as undeclared rather
+    // than drawing an empty label nobody can act on.
+    expect(view?.runs[0]?.tasks[1]?.owner).toBeUndefined()
+  })
+})

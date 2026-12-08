@@ -158,6 +158,7 @@ export function panelGraph(run: RunView, t: Translate): DagGraphTask[] {
       detail: task.error ?? task.output,
       instruction: task.title,
       ...task.round === undefined ? {} : { round: task.round },
+      ...task.owner === undefined ? {} : { owner: task.owner },
     }
   })
 }

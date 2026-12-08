@@ -153,3 +153,24 @@ describe('the human gate in a version diff', () => {
     expect(diffVersions(version(false), { ...version(false), version: 2 }).changed).toEqual([])
   })
 })
+
+describe('the owner in a version diff', () => {
+  const version = (owner?: string) => ({
+    version: 1,
+    tasks: [{ id: 'design', do: 'write the design', dependsOn: [] as string[], ...owner === undefined ? {} : { owner } }],
+  })
+
+  it('reports an owner being set, changed, or dropped', () => {
+    expect(diffVersions(version(), { ...version('张三'), version: 2 }).changed[0]?.changes)
+      .toEqual([{ field: 'owner', before: '', after: '张三' }])
+    expect(diffVersions({ ...version('张三'), version: 1 }, { ...version('李四'), version: 2 }).changed[0]?.changes)
+      .toEqual([{ field: 'owner', before: '张三', after: '李四' }])
+    // Dropping the owner is a change too: nobody is accountable any more.
+    expect(diffVersions({ ...version('张三'), version: 1 }, { ...version(), version: 2 }).changed[0]?.changes)
+      .toEqual([{ field: 'owner', before: '张三', after: '' }])
+  })
+
+  it('stays quiet when the owner is unchanged', () => {
+    expect(diffVersions(version('张三'), { ...version('张三'), version: 2 }).changed).toEqual([])
+  })
+})

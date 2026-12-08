@@ -86,6 +86,8 @@ export const indexedTaskSchema = z.object({
   round: z.number().int().positive().optional(),
   /** Whether the template declared a human gate on this task; absent in rows written before v8. */
   human: z.boolean().optional(),
+  /** Who the template made accountable for this task; absent in rows written before v9. */
+  owner: z.string().max(30).optional(),
 }).strict()
 
 /** One run as the catalog carries it. */
@@ -126,12 +128,12 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 8,
+  version: 9,
   // v1 rows lack the graph fields, v2 the resolved config, v3 per-task timing,
   // v4 the container session, v5 the attempt and failure records, v6 the
-  // resolved retry policy, and v7 the human gate fields; the schema declares all
-  // of them optional.
-  compatibleVersions: [1, 2, 3, 4, 5, 6, 7],
+  // resolved retry policy, v7 the human gate fields, and v8 the task owner; the
+  // schema declares all of them optional.
+  compatibleVersions: [1, 2, 3, 4, 5, 6, 7, 8],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
@@ -159,6 +161,8 @@ export interface IndexTaskChange {
   readonly round?: number | undefined
   /** Whether the task opens a human gate, published with its first transition. */
   readonly human?: boolean | undefined
+  /** Who is accountable for the task, published with its first transition. */
+  readonly owner?: string | undefined
   /** When the transition happened, used to derive a task's start and end. */
   readonly at: number
 }
@@ -221,6 +225,7 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
         ...change.restored === undefined ? {} : { restored: change.restored },
         ...change.round === undefined ? {} : { round: change.round },
         ...change.human === undefined ? {} : { human: change.human },
+        ...change.owner === undefined ? {} : { owner: change.owner },
       }
       // `exactOptionalPropertyTypes` forbids writing `endedAt: undefined`, so a
       // cleared end is removed rather than blanked.

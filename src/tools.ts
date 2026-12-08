@@ -83,6 +83,7 @@ function taskOf(task: {
   agent_preset?: string | undefined
   output?: string | undefined
   human?: boolean | undefined
+  owner?: string | undefined
   retry?: {
     max_attempts?: number | undefined
     backoff_ms?: number | undefined
@@ -101,6 +102,7 @@ function taskOf(task: {
     ...task.agent_preset === undefined ? {} : { agentPreset: task.agent_preset },
     ...task.output === undefined ? {} : { output: task.output },
     ...task.human === true ? { human: true } : {},
+    ...task.owner === undefined ? {} : { owner: task.owner },
     ...retry === undefined ? {} : { retry },
   }
 }
@@ -155,6 +157,10 @@ const TASK_ITEM_SCHEMA = {
     agent_preset: { type: 'string', description: 'Agent preset id giving this task\'s child its own composition; the provider must support it.' },
     output: { type: 'string', description: 'Expected artifact, passed to the child as guidance. Also what a SILENT failure is judged against.' },
     retry: RETRY_SCHEMA,
+    // The 30-character cap is enforced by the domain schema, not here: this DSL
+    // has no `maxLength`, and a description the model reads is a better guide
+    // than a constraint the tool layer would have to re-implement anyway.
+    owner: { type: 'string', description: 'Who is accountable for this node, in your own words: a person, a role, a team. Free text, at most 30 characters; the host stores it verbatim and never interprets it.' },
     human: { type: 'boolean', description: 'Open a human gate after this task: the task still runs, but its dependents wait until a person approves the output or sends the work back to an earlier task with a reason. Use it where a person must review before the next step spends money (a design review, a plan approval, a draft sign-off).' },
   },
 } as const

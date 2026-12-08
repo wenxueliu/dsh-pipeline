@@ -357,6 +357,17 @@ describe('askGateDecision', () => {
     expect(decision?.detail).toContain('the design says X')
   })
 
+  it('names the accountable person on the card, and says so when nobody is', async () => {
+    const owned = seam([{ id: 'pipeline-gate-decision', selected: [GATE_APPROVE_LABEL] }])
+    await askGateDecision(owned as never, { gate: { ...gate, owner: '张三 / 架构组' }, titles, agent: {} })
+    expect(owned.asked[0]?.questions[0]?.detail).toContain('**Owner.** 张三 / 架构组')
+
+    // Silence would read as "the card forgot", not as "the template declared none".
+    const unowned = seam([{ id: 'pipeline-gate-decision', selected: [GATE_APPROVE_LABEL] }])
+    await askGateDecision(unowned as never, { gate, titles, agent: {} })
+    expect(unowned.asked[0]?.questions[0]?.detail).toContain('**Owner.** not declared')
+  })
+
   it('reads the approve label as approval and nothing else', async () => {
     const questions = seam([{ id: 'pipeline-gate-decision', selected: [GATE_APPROVE_LABEL] }])
     await expect(askGateDecision(questions as never, { gate, titles, agent: {} }))

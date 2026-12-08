@@ -404,3 +404,70 @@ describe('a gate a card is already showing', () => {
     }
   }, 60_000)
 })
+
+describe('the owner a template declares', () => {
+  it('reaches the run view and the catalog, and stays out of the child prompt', async () => {
+    const { root, service, calls, dispose } = await mount()
+    try {
+      const template = await service.createTemplate({
+        name: 'owned',
+        tasks: [
+          { id: 'design', do: 'write design', owner: '张三 / 架构组' },
+          { id: 'build', do: 'build it', depends_on: ['design'], owner: '李四' },
+        ],
+      })
+      const started = await service.startRun(root, { templateId: template.id })
+      await waitForSettled(service, root, started.runId)
+      const view = service.getRun(root, started.runId)
+      expect(view.tasks.find(task => task.id === 'design')?.owner).toBe('张三 / 架构组')
+      expect(view.tasks.find(task => task.id === 'build')?.owner).toBe('李四')
+      // The catalog is what the Pipelines page reads.
+      const indexed = service.getIndexedRun(started.runId)
+      expect(indexed?.tasks.find(task => task.id === 'design')?.owner).toBe('张三 / 架构组')
+      // The owner does not enter the child's prompt. It names who is accountable
+      // to a reader; the child is given work and upstream outputs, and widening
+      // that contract for a field nobody acts on would change every prompt.
+      const buildPrompt = calls.filter(call => call.includes('build it')).at(-1) ?? ''
+      expect(buildPrompt).not.toContain('李四')
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+
+  it('refuses an owner longer than thirty characters instead of truncating it', async () => {
+    const { service, dispose } = await mount()
+    try {
+      await expect(service.createTemplate({
+        name: 'too-long',
+        tasks: [{ id: 'a', do: 'x', owner: 'x'.repeat(31) }],
+      })).rejects.toBeDefined()
+      // Thirty exactly is fine: the cap is a limit, not a suggestion.
+      const allowed = await service.createTemplate({
+        name: 'at-the-cap',
+        tasks: [{ id: 'a', do: 'x', owner: 'x'.repeat(30) }],
+      })
+      expect(allowed.currentVersion).toBe(1)
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+
+  it('follows a task that omits the owner in the template', async () => {
+    const { root, service, dispose } = await mount()
+    try {
+      const template = await service.createTemplate({
+        name: 'mixed',
+        tasks: [
+          { id: 'a', do: 'work a', owner: '甲' },
+          { id: 'b', do: 'work b', depends_on: ['a'] },
+        ],
+      })
+      const started = await service.startRun(root, { templateId: template.id })
+      await waitForSettled(service, root, started.runId)
+      // Absent stays absent: an unowned node must not inherit its dependency's owner.
+      expect(service.getRun(root, started.runId).tasks.find(task => task.id === 'b')?.owner).toBeUndefined()
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+})

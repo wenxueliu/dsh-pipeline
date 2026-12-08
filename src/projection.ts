@@ -55,6 +55,8 @@ const taskViewSchema = z.object({
   round: z.number().int().positive().optional(),
   /** Whether the task opens a human gate. */
   human: z.boolean().optional(),
+  /** Who is accountable for this task, as the template declared it. */
+  owner: z.string().optional(),
 })
 
 /** One gate holding a run, as the wire view reports it. */
@@ -120,6 +122,9 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
   const agent = data.agent ?? previous?.agent
   const model = data.model ?? previous?.model
   const agentPreset = data.agentPreset ?? previous?.agentPreset
+  // Like the title, the owner only arrives with the initial `pending` row; a
+  // later transition that omits it must not blank what the run was started with.
+  const owner = data.owner ?? previous?.owner
   const title = data.title ?? previous?.title
   const attempts = data.attempt ?? previous?.attempts
   const failure = data.failure ?? previous?.failure
@@ -143,6 +148,7 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
     ...data.restored === undefined ? {} : { restored: data.restored },
     ...data.round === undefined ? {} : { round: data.round },
     ...data.human === undefined ? {} : { human: data.human },
+    ...owner === undefined ? {} : { owner },
   }
   if (data.status === 'in_progress' && previousStartedAt === undefined) next.startedAt = time
   if (TERMINAL.has(data.status)) next.endedAt = time
@@ -262,9 +268,10 @@ export function createProjection(): ProjectionDefinition<'pipeline', PipelineSta
 } {
   return {
     key: 'pipeline',
+    // 7: each task also carries the owner its template declared.
     // 6: a run reports the human gates holding it, and each task its rework round,
     // so a run waiting on a person reads as waiting rather than as unfinished.
-    stateVersion: 6,
+    stateVersion: 7,
     stateSchema,
     wire: {
       viewSchema: stateSchema.omit({ sessionId: true, inherited: true }),

@@ -173,9 +173,9 @@ describe('container session in the catalog', () => {
   })
 
   it('accepts every earlier row through the compatible window', () => {
-    // v8 adds the human gate fields; every earlier generation still reads.
-    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6, 7])
-    expect(runsDomain.version).toBe(8)
+    // v9 adds the task owner; every earlier generation still reads.
+    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    expect(runsDomain.version).toBe(9)
   })
 })
 

@@ -629,6 +629,7 @@ export class PipelineService extends Service {
           ...runtime?.model === undefined ? {} : { model: runtime.model },
           ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
           ...task.human === true ? { human: true } : {},
+          ...task.owner === undefined ? {} : { owner: task.owner },
         })
       }
     }
@@ -647,6 +648,7 @@ export class PipelineService extends Service {
         ...runtime?.model === undefined ? {} : { model: runtime.model },
         ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
         ...task.human === true ? { human: true } : {},
+        ...task.owner === undefined ? {} : { owner: task.owner },
       }
     })
     const index: RunIndexRecord = {

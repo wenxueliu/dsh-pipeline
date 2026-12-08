@@ -85,6 +85,13 @@ export interface OpenGate {
   readonly output: string
   /** Where the work may be sent back to: the task itself and its ancestors, nearest first. */
   readonly targets: string[]
+  /**
+   * Who the template made accountable for this node, when it said.
+   *
+   * On the gate rather than only in the graph: a review is a decision about
+   * someone's work, and the person approving may not be that person.
+   */
+  readonly owner?: string | undefined
 }
 
 /**
@@ -506,6 +513,7 @@ export class DagRun {
       round: state.round,
       output: state.output ?? '',
       targets: this.ancestryOf(state.task.id),
+      ...state.task.owner === undefined ? {} : { owner: state.task.owner },
     }
   }
 

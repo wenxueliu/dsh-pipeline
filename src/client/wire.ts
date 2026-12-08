@@ -58,6 +58,8 @@ export interface TaskView {
   round?: number
   /** Whether the template declared a human gate on this task. */
   human?: boolean
+  /** Who is accountable for this task, as the template declared it. */
+  owner?: string
 }
 
 /** One gate holding a run, as the wire view reports it. */
@@ -113,6 +115,8 @@ export interface TaskDefinitionView {
   retry?: RetryPolicyView
   /** Whether this task opens a human gate in front of its dependents. */
   human?: boolean
+  /** Who is accountable for this node, as the author wrote it. */
+  owner?: string
 }
 
 /** A retry policy, as the browser reads it. */
@@ -192,6 +196,8 @@ export interface IndexedTaskView {
   round?: number
   /** Whether the template declared a human gate on this task. */
   human?: boolean
+  /** Who is accountable for this task, as the template declared it. */
+  owner?: string
 }
 
 /** One run of the host-wide catalog. */
@@ -253,6 +259,20 @@ export interface StagedPreviewView {
     /** Version the catalog currently serves; absent for a new template. */
     currentVersion?: number
   }
+}
+
+/**
+ * Narrow an owner: a trimmed non-empty string, or nothing.
+ *
+ * Blank is absent rather than an empty name. The domain schema already refuses it
+ * on the way in, so this only guards the wire — but a view that drew an empty
+ * label would look like a failed load instead of an unowned node.
+ * @param value - the raw field.
+ * @returns the owner, or `undefined` when it is absent or blank.
+ */
+function ownerText(value: unknown): string | undefined {
+  const text = typeof value === 'string' ? value.trim() : undefined
+  return text === undefined || text === '' ? undefined : text
 }
 
 const TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'in_progress', 'awaiting_human', 'done', 'failed', 'skipped'])
@@ -457,6 +477,7 @@ function readTask(value: unknown): TaskView | undefined {
   const attempts = count(value.attempts)
   const failure = readFailure(value.failure)
   const round = count(value.round)
+  const owner = ownerText(value.owner)
   return {
     id,
     status: status as TaskStatus,
@@ -473,6 +494,7 @@ function readTask(value: unknown): TaskView | undefined {
     ...value.restored === true ? { restored: true } : {},
     ...round === undefined ? {} : { round },
     ...value.human === true ? { human: true } : {},
+    ...owner === undefined ? {} : { owner },
   }
 }
 
@@ -499,6 +521,7 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
   const attemptSessions = strings(value.attemptSessions)
   const failure = readFailure(value.failure)
   const round = count(value.round)
+  const owner = ownerText(value.owner)
   return {
     id,
     status: status as TaskStatus,
@@ -518,6 +541,7 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
     ...value.restored === true ? { restored: true } : {},
     ...round === undefined ? {} : { round },
     ...value.human === true ? { human: true } : {},
+    ...owner === undefined ? {} : { owner },
   }
 }
 
@@ -647,6 +671,7 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
     const agentPreset = text(entry.agentPreset)
     const output = text(entry.output)
     const retry = readRetryPolicy(entry.retry)
+    const taskOwner = ownerText(entry.owner)
     tasks.push({
       id,
       do: task,
@@ -659,6 +684,8 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
       ...output === undefined ? {} : { output },
       ...retry === undefined ? {} : { retry },
       ...entry.human === true ? { human: true } : {},
+      // Empty is absent: an owner left blank is not a person named "".
+      ...taskOwner === undefined ? {} : { owner: taskOwner },
     })
   }
   if (tasks.length === 0) return undefined

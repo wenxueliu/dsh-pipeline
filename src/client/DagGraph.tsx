@@ -42,6 +42,8 @@ export interface DagGraphTask {
   instruction?: string | undefined
   /** Rework round this node is on; above 1 it is drawn as a badge. */
   round?: number | undefined
+  /** Who is accountable for this node, as the template declared it. */
+  owner?: string | undefined
 }
 
 /** Props of the graph. */
@@ -59,7 +61,9 @@ export interface DagGraphProps {
 }
 
 const NODE_WIDTH = 184
-const NODE_HEIGHT = 72
+// Four lines now: state, title, subtitle, owner — the owner gets its own line
+// rather than sharing the subtitle's, where a long either would collide.
+const NODE_HEIGHT = 84
 const PADDING = 24
 const MIN_ZOOM = 0.35
 const MAX_ZOOM = 1.8
@@ -335,6 +339,13 @@ export function DagGraph({ tasks, t, onSelect, selected, exportName, note }: Dag
                     <text x={12} y={60} className="dsh-pipeline-dagSubtitle">
                       {clip(subtitleOf(task, t), 30)}
                     </text>
+                    {task.owner === undefined
+                      ? null
+                      : (
+                        <text x={12} y={76} className="dsh-pipeline-dagOwner">
+                          {clip(fill(t('dag.owner'), { name: task.owner }), 30)}
+                        </text>
+                      )}
                     {/* A rework round is drawn on the node itself: the graph keeps
                         its acyclic layout, so an earlier round cannot be an edge. */}
                     {roundOf(task) === undefined

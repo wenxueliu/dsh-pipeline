@@ -492,6 +492,7 @@ function templateGraph(version: TemplateVersionView | undefined): DagGraphTask[]
       ...routing === '' ? {} : { subtitle: routing },
       detail: task.do,
       instruction: task.output ?? task.do.split('\n', 1)[0],
+      ...task.owner === undefined ? {} : { owner: task.owner },
     }
   })
 }

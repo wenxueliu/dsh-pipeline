@@ -82,13 +82,14 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
     lines.push(escapeInline(draft.description))
   }
   lines.push('')
-  lines.push('| # | Task | Depends on | Runs on | Expected output | Gate |')
-  lines.push('|---|---|---|---|---|---|')
+  lines.push('| # | Task | Owner | Depends on | Runs on | Expected output | Gate |')
+  lines.push('|---|---|---|---|---|---|---|')
   draft.tasks.forEach((task, index) => {
     const runsOn = [task.agent, task.model].filter((value): value is string => value !== undefined).join(' / ')
     const row = [
       String(index + 1),
       `\`${task.id}\`: ${escapeCell(task.do.split('\n', 1)[0] ?? '')}`,
+      task.owner === undefined ? '—' : escapeCell(task.owner),
       task.depends_on === undefined || task.depends_on.length === 0 ? '—' : task.depends_on.map(id => `\`${id}\``).join(', '),
       runsOn === '' ? 'template default' : runsOn,
       task.output === undefined || task.output === '' ? '—' : escapeCell(task.output),
