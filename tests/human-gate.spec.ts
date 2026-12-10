@@ -115,6 +115,8 @@ async function mount(options: { questions?: boolean } = {}): Promise<Mounted> {
     taskTimeoutMs: 30_000,
     maxTaskAttempts: 5,
     maxRetryBackoffMs: 0,
+    maxNestedDepth: 3,
+    maxExpandedTasks: 64,
   })
   return {
     ctx,

@@ -9,7 +9,7 @@ import { z } from 'zod'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { pluginRecordOf } from '@deepseek-ai/dsh-session'
-import { gateRecordSchema, runRecordSchema, runStatusRecordSchema, taskRecordSchema } from './records.ts'
+import { expansionSnapshotSchema, gateRecordSchema, runRecordSchema, runStatusRecordSchema, taskRecordSchema } from './records.ts'
 import type { GateView } from './types.ts'
 
 /** Runs retained per Session; older runs fall out of memory-only projection state. */
@@ -57,6 +57,8 @@ const taskViewSchema = z.object({
   human: z.boolean().optional(),
   /** Who is accountable for this task, as the template declared it. */
   owner: z.string().optional(),
+  /** Instance path the task was spliced under; absent for the root template's own tasks. */
+  instance: z.string().optional(),
 })
 
 /** One gate holding a run, as the wire view reports it. */
@@ -65,6 +67,13 @@ const gateViewSchema = z.object({
   title: z.string().optional(),
   round: z.number().int().positive(),
   targets: z.array(z.string().min(1)),
+})
+
+const instanceViewSchema = z.object({
+  path: z.string().min(1),
+  templateId: z.string().min(1),
+  templateName: z.string().min(1),
+  templateVersion: z.number().int().positive(),
 })
 
 const runViewSchema = z.object({
@@ -84,7 +93,16 @@ const runViewSchema = z.object({
    * says why it is not moving.
    */
   gates: z.array(gateViewSchema).optional(),
+  /** Template versions spliced into this run, one per instance path. */
+  instances: z.array(instanceViewSchema).optional(),
+  /** The recorded flat graph; present only when a template was spliced in. */
+  expansion: expansionSnapshotSchema.optional(),
 })
+
+/** The projected run without its expansion snapshot: everything the browser needs. */
+const wireRunSchema = runViewSchema.omit({ expansion: true })
+/** The projection's wire view. */
+const wireSchema = z.object({ runs: z.array(wireRunSchema) })
 
 /** Projected task state. */
 export type ProjectedTask = z.infer<typeof taskViewSchema>
@@ -100,8 +118,8 @@ export const stateSchema = z.object({
 
 /** Rebuilt run state for one Session. */
 export type PipelineState = z.infer<typeof stateSchema>
-/** The wire view: exactly the runs, with no Session bookkeeping. */
-export type PipelineView = { runs: ProjectedRun[] }
+/** The wire view: exactly the runs, with no Session bookkeeping or expansion snapshot. */
+export type PipelineView = z.infer<typeof wireSchema>
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
@@ -126,6 +144,7 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
   // later transition that omits it must not blank what the run was started with.
   const owner = data.owner ?? previous?.owner
   const title = data.title ?? previous?.title
+  const instance = data.instance ?? previous?.instance
   const attempts = data.attempt ?? previous?.attempts
   const failure = data.failure ?? previous?.failure
   // A later attempt reopens a task an earlier one settled, so the failure it
@@ -149,6 +168,7 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
     ...data.round === undefined ? {} : { round: data.round },
     ...data.human === undefined ? {} : { human: data.human },
     ...owner === undefined ? {} : { owner },
+    ...instance === undefined ? {} : { instance },
   }
   if (data.status === 'in_progress' && previousStartedAt === undefined) next.startedAt = time
   if (TERMINAL.has(data.status)) next.endedAt = time
@@ -219,6 +239,15 @@ export function foldRecord(state: PipelineState, type: string, data: unknown, ti
       tasks: [],
       ...record.params === undefined ? {} : { params: record.params },
       ...record.resumedFrom === undefined ? {} : { resumedFrom: record.resumedFrom },
+      ...record.expansion === undefined ? {} : {
+        instances: record.expansion.instances.map(instance => ({
+          path: instance.path,
+          templateId: instance.templateId,
+          templateName: instance.templateName,
+          templateVersion: instance.templateVersion,
+        })),
+        expansion: record.expansion,
+      },
     }]
     return { ...state, runs: runs.slice(-MAX_RUNS) }
   }
@@ -268,14 +297,16 @@ export function createProjection(): ProjectionDefinition<'pipeline', PipelineSta
 } {
   return {
     key: 'pipeline',
+    // 8: a run may execute an expanded graph, so it carries the spliced versions
+    // and (host-side) the recorded snapshot a resume rebuilds from.
     // 7: each task also carries the owner its template declared.
     // 6: a run reports the human gates holding it, and each task its rework round,
     // so a run waiting on a person reads as waiting rather than as unfinished.
-    stateVersion: 7,
+    stateVersion: 8,
     stateSchema,
     wire: {
-      viewSchema: stateSchema.omit({ sessionId: true, inherited: true }),
-      view: state => ({ runs: state.runs }),
+      viewSchema: wireSchema,
+      view: state => ({ runs: state.runs.map(({ expansion: _expansion, ...run }) => run) }),
       summary: false,
     },
     init: (header: SessionHeader, inherited: number) => ({ sessionId: header.id, inherited, runs: [] }),

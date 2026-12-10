@@ -173,9 +173,10 @@ describe('container session in the catalog', () => {
   })
 
   it('accepts every earlier row through the compatible window', () => {
-    // v9 adds the task owner; every earlier generation still reads.
-    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
-    expect(runsDomain.version).toBe(9)
+    // v10 adds the spliced instances and each task's instance path; every
+    // earlier generation still reads.
+    expect(runsDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    expect(runsDomain.version).toBe(10)
   })
 })
 

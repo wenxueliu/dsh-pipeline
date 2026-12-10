@@ -74,7 +74,8 @@ function retryOf(retry: {
 /** Normalize one authored task from the tool's snake_case arguments. */
 function taskOf(task: {
   id: string
-  do: string
+  do?: string | undefined
+  sub_pipeline?: { template_id: string; version?: number | undefined } | undefined
   depends_on?: string[] | undefined
   agent?: string | undefined
   model?: string | undefined
@@ -93,7 +94,13 @@ function taskOf(task: {
   const retry = retryOf(task.retry)
   return {
     id: task.id,
-    do: task.do,
+    ...task.do === undefined ? {} : { do: task.do },
+    ...task.sub_pipeline === undefined ? {} : {
+      subPipeline: {
+        templateId: task.sub_pipeline.template_id,
+        ...task.sub_pipeline.version === undefined ? {} : { version: task.sub_pipeline.version },
+      },
+    },
     ...task.depends_on === undefined ? {} : { depends_on: task.depends_on },
     ...task.agent === undefined ? {} : { agent: task.agent },
     ...task.model === undefined ? {} : { model: task.model },
@@ -147,8 +154,17 @@ const TASK_ITEM_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    id: { type: 'string', required: true, description: 'Unique task id within the template.' },
-    do: { type: 'string', required: true, description: 'Work the child agent must perform, stated as an instruction.' },
+    id: { type: 'string', required: true, description: 'Unique task id within the template. A sub_pipeline task\'s id also names its instance, so its expanded tasks appear as `<id>.<task>`.' },
+    do: { type: 'string', description: 'Work the child agent must perform, stated as an instruction. Declare it unless the task is a sub_pipeline reference.' },
+    sub_pipeline: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        template_id: { type: 'string', required: true, description: 'Template whose graph is spliced in when the run starts. The reference itself does not execute.' },
+        version: { type: 'integer', description: 'Version to splice; omit to pin whatever the template serves when the run starts. The resolved version is recorded with the run.' },
+      },
+      description: 'Run another template\'s tasks as part of this graph. Declare it instead of `do`; the run executes the referenced tasks under `<id>.<task>` ids. A reference cannot set agent/model/retry/human/owner/output — declare those on the referenced template\'s tasks.',
+    },
     depends_on: { type: 'array', items: { type: 'string' }, description: 'Task ids that must finish before this task starts.' },
     agent: { type: 'string', description: 'Subagent provider for this task; overrides the template default.' },
     model: { type: 'string', description: 'Model for this task\'s child session; overrides the template default.' },
@@ -188,12 +204,13 @@ export function apply(ctx: Context): void {
     name: 'pipeline_template',
     description: [
       'Author, list, or read durable DAG pipeline templates. Use this when the user asks for a multi-step workflow that should run as separate agents, or asks to see or revise a saved one.',
-      'A template is a named task graph; each task runs in its own new Session and may depend on earlier tasks. A task\'s `do` must be self-contained: its child Session sees only `do`, the run `params`, and its upstream tasks\' outputs, never this conversation.',
+      'A template is a named task graph; each task runs in its own new Session and may depend on earlier tasks. A task is either a `do` instruction or a `sub_pipeline` reference to another template version. A reference is expanded when a run starts: the referenced tasks join the same graph under `<reference id>.<task id>` ids, the reference node itself never executes, and the run stays one flat pipeline — same retry, gates, timeouts, and resume as a hand-written graph. A reference cannot set retry/human/owner/output/agent/model; declare those on the referenced template\'s tasks. Prefer a reference when the same sequence is reused by more than one template; prefer copying the steps when the sequence is one-off.',
+      'A task\'s `do` must be self-contained: its child Session sees only `do`, the run `params`, and its upstream tasks\' outputs, never this conversation. A spliced template shares the run\'s `params`; its first tasks additionally receive the outputs of the reference\'s `depends_on` under `input.entry` (a string for one dependency, an object keyed by their task names for several), plus the usual `input.upstream`. If two assemblies must receive different inputs, give them different upstream tasks or run them as separate runs — a reference takes no arguments.',
       'A template is also one scenario\'s SOP — a standing sequence reused every time that scenario comes up ("write the weekly digest", "review a batch of contracts"), not a one-off script. Distinguish three kinds of change before acting: a new INPUT (another topic, article, or batch) is pipeline_run\'s `params`, so the template is untouched; a changed SOP (another step, a different dependency, a rewritten instruction, new defaults) is the NEXT VERSION of the same template, so pass the original template_id; only a different SCENARIO (a different goal and artifact) deserves a new template, which is create without a template_id.',
       'AUTHORING IS TWO STEPS. First call action "preview" with the full draft: it validates structure, the graph, and whether this host can run every task, and returns `violations` (problems that block a create), `warnings` (notes worth showing), and a rendered `markdown` summary. Nothing is written. Fix every violation and preview again; repeat as many times as needed, and ask the user about anything still ambiguous with ask_user_question rather than guessing — a task\'s `do` is the only thing its child will ever see, so a vague instruction cannot be repaired later.',
       'When preview answers with no violations, call action "create" with the SAME arguments. The create shows the rendered draft to the user as a blocking confirmation and only writes once they approve; choosing to keep editing returns their feedback as an error, so revise and preview again. Never call create before a preview of those exact arguments came back clean, and never call create twice for the same draft.',
       'create without template_id starts a new template. create with template_id appends a new version and leaves earlier versions intact. Templates persist across sessions; prefer appending a version over creating a duplicate template when revising a pipeline.',
-      'Example round: preview { "action": "preview", "name": "tech-article", "tasks": [ { "id": "research", "do": "Research the topic and list findings", "output": "notes" }, { "id": "draft", "do": "Write 800 words from the notes", "depends_on": ["research"], "output": "draft" } ] } → then create with the same name and tasks.',
+      'Example round: preview { "action": "preview", "name": "tech-article", "tasks": [ { "id": "research", "do": "Research the topic and list findings", "output": "notes" }, { "id": "draft", "do": "Write 800 words from the notes", "depends_on": ["research"], "output": "draft" }, { "id": "check", "sub_pipeline": { "template_id": "fact-check" }, "depends_on": ["draft"] } ] } → then create with the same name and tasks.',
       'Each task runs in its own new Session, so it can pick its own model: set `defaults` once for the whole template (provider, model, reasoning_effort, max_tokens, agent_preset) and let a task override any of them. Resolution order is plugin default → template defaults → task. A run may override the provider for every task.',
       'RETRY IS OPT-IN. `retry` (on a task, or on `defaults` for every task) takes `max_attempts`, `backoff_ms`, and `max_backoff_ms`. Omitted means one attempt — the default, and the right answer unless the user asked for a resilient step. A retried attempt runs in a FRESH Session, so a retry cannot build on what the failed attempt did; if a node must recover work in place, split it into two tasks instead. This host caps whatever you author, so a large number here is a request, not a promise.',
       'List before creating when the user may already have a suitable template: when the user asks for a workflow in a scenario the catalog already covers, run that template with new params instead of building a near-duplicate.',
@@ -309,7 +326,7 @@ export function apply(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'pipeline_run',
     description: [
-      'Start, inspect, list, resume, abort, or delete pipeline runs of a template created by pipeline_template.',
+      'Start, inspect, list, resume, abort, or delete pipeline runs of a template created by pipeline_template. A run started from a template that references another one executes the EXPANDED graph: its tasks are the referenced templates\' tasks under qualified ids such as `check.extract`, and the run view lists each spliced version under `instances`. Use those qualified ids when settling a gate. The reference node does not appear.',
       'start returns immediately with the run id; the tasks keep executing in the background.',
       'Poll with action "get" until status is succeeded, failed, aborted, or interrupted, then read each task output from the same result. There is no completion notification, so report progress to the user between polls instead of waiting silently.',
       'Example: pipeline_run { "action": "start", "template_id": "tech-article", "params": { "topic": "cooling" } }, then pipeline_run { "action": "get", "run_id": "<run id>" } until it settles.',

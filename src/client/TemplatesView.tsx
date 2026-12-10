@@ -417,7 +417,21 @@ function TemplateDetailView({ t, locale, templateId, onBack, openRun, openSessio
                   </td>
                   <td>{task.dependsOn.length === 0 ? '—' : task.dependsOn.join(', ')}</td>
                   <td className="dsh-pipeline-cellText">
-                    {task.output ?? task.do}
+                    {task.subPipeline === undefined
+                      ? task.output ?? task.do ?? ''
+                      : (
+                        <span className="dsh-pipeline-reference">
+                          <span className="dsh-pipeline-arrow">→</span>
+                          {' '}
+                          <span className="dsh-pipeline-mono">{task.subPipeline.templateId}</span>
+                          {' '}
+                          <span className="dsh-pipeline-tag">
+                            {task.subPipeline.version === undefined
+                              ? t('task.subPipelineCurrent')
+                              : fill(t('task.subPipelineVersion'), { version: task.subPipeline.version })}
+                          </span>
+                        </span>
+                      )}
                     {task.agent === undefined ? null : <span className="dsh-pipeline-tag">{task.agent}</span>}
                     {task.model === undefined ? null : <span className="dsh-pipeline-tag">{task.model}</span>}
                   </td>
@@ -490,14 +504,17 @@ function templateGraph(version: TemplateVersionView | undefined): DagGraphTask[]
   return version.tasks.map(task => {
     // A template has no run state, so the state line already reads "Pending";
     // the second line names the authored routing, and falls back to the edges.
-    const routing = [task.agent, task.model].filter((value): value is string => value !== undefined).join(' · ')
+    const reference = task.subPipeline
+    const routing = reference === undefined
+      ? [task.agent, task.model].filter((value): value is string => value !== undefined).join(' · ')
+      : `splices ${reference.templateId}${reference.version === undefined ? '' : ` v${String(reference.version)}`}`
     return {
       id: task.id,
       status: 'pending',
       dependsOn: task.dependsOn,
       ...routing === '' ? {} : { subtitle: routing },
-      detail: task.do,
-      instruction: task.output ?? task.do.split('\n', 1)[0],
+      detail: reference === undefined ? task.do : `Splices ${reference.templateId} into this template when a run starts.`,
+      instruction: reference === undefined ? task.output ?? (task.do ?? '').split('\n', 1)[0] : reference.templateId,
       ...task.owner === undefined ? {} : { owner: task.owner },
     }
   })

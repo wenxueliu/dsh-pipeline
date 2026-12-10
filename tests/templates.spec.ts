@@ -96,10 +96,10 @@ describe('template schema generations', () => {
     expect(parsed.versions[0]?.tasks[0]?.model).toBeUndefined()
   })
 
-  it('declares v6 while still accepting v1 through v5 rows', () => {
-    // v6 adds the optional `owner`; every earlier row still reads.
-    expect(templatesDomain.version).toBe(6)
-    expect(templatesDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5])
+  it('declares v7 while still accepting v1 through v6 rows', () => {
+    // v7 adds the optional sub-pipeline reference; every earlier row still reads.
+    expect(templatesDomain.version).toBe(7)
+    expect(templatesDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6])
   })
 
   it('reads a row without lifecycle fields as a live template', () => {
@@ -290,5 +290,39 @@ describe('retry policy schema', () => {
   it('stays readable for a version that authored no policy', () => {
     const parsed = templateRecordSchema.parse(withRetry(undefined))
     expect(parsed.versions[0]?.tasks[0]?.retry).toBeUndefined()
+  })
+})
+
+describe('template references', () => {
+  it('accepts a task that references another template instead of carrying a do', () => {
+    const tasks: TaskDefinition[] = [
+      { id: 'draft', do: 'write' },
+      { id: 'check', subPipeline: { templateId: 'fact-check' }, depends_on: ['draft'] },
+    ]
+    expect(taskDefinitionSchema.parse(tasks[1] as TaskDefinition).subPipeline).toEqual({ templateId: 'fact-check' })
+    expect(validateTemplate(tasks)).toEqual([])
+  })
+
+  it('rejects a task that declares both a do and a reference, or neither', () => {
+    const both: TaskDefinition = { id: 'a', do: 'work', subPipeline: { templateId: 'b' } }
+    expect(validateTemplate([both]).join(' ')).toContain('declare either `do` or `subPipeline`, not both')
+    const neither: TaskDefinition = { id: 'a' }
+    expect(validateTemplate([neither]).join(' ')).toContain('needs a `do` instruction or a `subPipeline` reference')
+  })
+
+  it('rejects execution settings on a reference, naming the field', () => {
+    const violations = validateTemplate([
+      { id: 'check', subPipeline: { templateId: 'fact-check' }, retry: { maxAttempts: 2 }, human: true, owner: 'team' },
+    ])
+    const text = violations.join('\n')
+    expect(text).toContain('sub-pipeline reference cannot set `retry`')
+    expect(text).toContain('cannot set `human`')
+    expect(text).toContain('cannot set `owner`')
+  })
+
+  it('stores a reference version only when pinned', () => {
+    const parsed = taskDefinitionSchema.parse({ id: 'check', subPipeline: { templateId: 'fact-check' } })
+    expect(parsed.subPipeline?.version).toBeUndefined()
+    expect(() => taskDefinitionSchema.parse({ id: 'check', subPipeline: { templateId: 'fact-check', version: 0 } })).toThrow()
   })
 })

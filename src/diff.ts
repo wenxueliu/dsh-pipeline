@@ -49,10 +49,17 @@ export interface DiffRetry {
   maxBackoffMs?: number | undefined
 }
 
+/** A task's reference to another template version, as the diff compares it. */
+export interface DiffReference {
+  templateId: string
+  version?: number | undefined
+}
+
 /** One task of a version, as the diff needs to see it. */
 export interface DiffTask {
   id: string
-  do: string
+  do?: string | undefined
+  subPipeline?: DiffReference | undefined
   dependsOn: readonly string[]
   agent?: string | undefined
   model?: string | undefined
@@ -82,7 +89,7 @@ export interface DiffVersion {
 }
 
 /** Task fields compared when a task exists in both versions. */
-const TASK_FIELDS = ['do', 'depends_on', 'agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'output', 'retry', 'human', 'owner'] as const
+const TASK_FIELDS = ['do', 'sub_pipeline', 'depends_on', 'agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'output', 'retry', 'human', 'owner'] as const
 /** Version-level fields compared when both versions declare defaults. */
 const DEFAULT_FIELDS = ['provider', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'retry'] as const
 
@@ -94,7 +101,8 @@ const DEFAULT_FIELDS = ['provider', 'model', 'reasoningEffort', 'maxTokens', 'ag
  */
 function taskFields(task: DiffTask): Record<string, string> {
   return {
-    do: task.do,
+    do: task.do ?? '',
+    sub_pipeline: describeReference(task.subPipeline),
     depends_on: [...task.dependsOn].join(', '),
     agent: task.agent ?? '',
     model: task.model ?? '',
@@ -108,6 +116,21 @@ function taskFields(task: DiffTask): Record<string, string> {
     human: task.human === true ? 'yes' : 'no',
     owner: task.owner ?? '',
   }
+}
+
+/**
+ * Render a template reference as comparable text.
+ *
+ * The version is part of the text on purpose: moving a reference from `v2` to
+ * "whatever is current" changes what a run executes as surely as changing the id.
+ * @param reference - the reference, if the task declares one.
+ * @returns its text form, empty for an ordinary task.
+ */
+function describeReference(reference: DiffReference | undefined): string {
+  if (reference === undefined) return ''
+  return reference.version === undefined
+    ? `${reference.templateId}@current`
+    : `${reference.templateId}@v${String(reference.version)}`
 }
 
 /**

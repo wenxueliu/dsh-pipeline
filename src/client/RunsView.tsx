@@ -13,6 +13,7 @@ import { fetchRunDetail, fetchRuns, fetchTemplateDetail } from './catalog.ts'
 import type { Translate } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
+import { instanceGroups } from './groups.ts'
 import { fill } from './locales.ts'
 import type { IndexedRunView, RetryPolicyView, RunDisplayStatus, TaskConfigView, TemplateVersionView } from './wire.ts'
 import { TaskView } from './TaskView.tsx'
@@ -258,6 +259,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
   const [state, setState] = useState<DetailState>({ status: 'loading' })
   const [taskId, setTaskId] = useState<string | undefined>(undefined)
   const [version, setVersion] = useState<TemplateVersionView | undefined>(undefined)
+  const [originVersions, setOriginVersions] = useState<Record<string, TemplateVersionView | undefined>>({})
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -292,6 +294,31 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
     return () => { controller.abort() }
   }, [templateId, templateVersion])
 
+  // A spliced task's instruction lives on the version it came from, so the task
+  // detail needs every instance's version too. Failures are tolerated: a retired
+  // template must not break the run view.
+  const instances = detail?.instances
+  const instancesKey = instances?.map(instance => `${instance.path}:${instance.templateId}:${String(instance.templateVersion)}`).join('|')
+  useEffect(() => {
+    if (instances === undefined || instances.length === 0) {
+      setOriginVersions({})
+      return
+    }
+    const controller = new AbortController()
+    void Promise.all(instances.map(async instance => {
+      try {
+        const result = await fetchTemplateDetail(instance.templateId, controller.signal)
+        return [instance.path, result.template.versions.find(item => item.version === instance.templateVersion)] as const
+      } catch {
+        return [instance.path, undefined] as const
+      }
+    })).then(entries => {
+      if (controller.signal.aborted) return
+      setOriginVersions(Object.fromEntries(entries))
+    })
+    return () => { controller.abort() }
+  }, [detail?.runId, instancesKey])
+
   const live = detail?.status === 'running'
   useEffect(() => {
     if (live !== true) return
@@ -319,6 +346,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
   const status = displayRunStatus(detail.status, detail.tasks)
   const gates = gatesOf(detail.tasks)
   const graphTasks = runGraph(detail, t)
+  const graphGroups = instanceGroups(detail.instances, detail.tasks, t)
   const params = detail.params === undefined ? undefined : describeParams(detail.params)
   const selectedTask = detail.tasks.find(task => task.id === taskId)
 
@@ -338,6 +366,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
           run={detail}
           task={selectedTask}
           version={version}
+          originVersions={originVersions}
           onBack={() => { setTaskId(undefined) }}
           onSelectTask={setTaskId}
           openSession={openSession}
@@ -390,6 +419,26 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
             </button>
           </dd>
         </div>
+        {detail.instances === undefined || detail.instances.length === 0 ? null : (
+          <div>
+            <dt>{t('runs.instances')}</dt>
+            <dd>
+              <span className="dsh-pipeline-instances">
+                {detail.instances.map(instance => (
+                  <button
+                    key={instance.path}
+                    type="button"
+                    className="dsh-pipeline-link dsh-pipeline-linkInline dsh-pipeline-mono"
+                    title={instance.path}
+                    onClick={() => { openTemplate(instance.templateId) }}
+                  >
+                    {instance.path} → {instance.templateName} {fill(t('templates.version'), { version: instance.templateVersion })}
+                  </button>
+                ))}
+              </span>
+            </dd>
+          </div>
+        )}
         {detail.resumedFrom === undefined ? null : (
           <div>
             <dt>{t('runs.resumedFrom')}</dt>
@@ -443,6 +492,7 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
         <DagGraph
           tasks={graphTasks}
           t={t}
+          groups={graphGroups}
           exportName={detail.runId}
           selected={taskId}
           onSelect={setTaskId}
@@ -473,6 +523,9 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
                       <span className="dsh-pipeline-mono">{task.id}</span>
                       {task.title === undefined ? null : <span className="dsh-pipeline-ellipsis" title={task.title}>{task.title}</span>}
                     </button>
+                    {task.instance === undefined
+                      ? null
+                      : <span className="dsh-pipeline-tag" title={fill(t('task.instancePath'), { path: task.instance })}>{task.instance}</span>}
                     {task.owner === undefined
                       ? null
                       : <span className="dsh-pipeline-owner" title={t('task.ownerHint')}>{task.owner}</span>}

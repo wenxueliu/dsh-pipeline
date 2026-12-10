@@ -19,12 +19,39 @@ export type RetryPolicyView = {
   maxBackoffMs?: number | undefined
 }
 
+/**
+ * A task that is not executed itself: when a run starts, this template version's
+ * graph is spliced into the parent graph, and the reference node disappears.
+ *
+ * A reference carries no execution settings. The tasks it contributes keep their
+ * own instructions, retry policies, gates, and owners from the referenced version.
+ */
+export type SubPipelineRef = {
+  /** The template whose graph is spliced in. */
+  templateId: string
+  /**
+   * The version to splice. Absent means "whatever the template serves when the
+   * run starts": the expansion records that number, so retries, re-entry, and
+   * resume all execute the same graph.
+   */
+  version?: number | undefined
+}
+
 /** One task in a template version. */
 export type TaskDefinition = {
-  /** Unique within the template version. */
+  /** Unique within the template version; a reference's id also names its instance. */
   id: string
-  /** The work the child agent must perform. */
-  do: string
+  /**
+   * The work the child agent must perform. Exactly one of `do` and `subPipeline`
+   * is declared; a reference task has no instruction of its own.
+   */
+  do?: string | undefined
+  /**
+   * Present when this task splices another template version into the graph at
+   * run start. Expansion replaces it with the referenced tasks; the run itself is
+   * one flat graph and never contains this node.
+   */
+  subPipeline?: SubPipelineRef | undefined
   /** Task ids that must reach `done` before this task starts. */
   depends_on?: string[] | undefined
   /** Subagent provider override; the template default, run override, or plugin default fills the gap. */
@@ -52,6 +79,27 @@ export type TaskDefinition = {
    * upstream task. Absent means the node releases its dependents by itself.
    */
   human?: boolean | undefined
+  /**
+   * Public name of each dependency's output, keyed by its qualified id. Set by
+   * expansion so a spliced task's prompt keeps the task ids its author wrote,
+   * instead of the qualified ids the run records.
+   */
+  upstreamNames?: Record<string, string> | undefined
+  /**
+   * Dependencies whose outputs form this task's `input.entry`: the actual data a
+   * sub-pipeline instance received. Set by expansion on the tasks that start an
+   * instance; absent everywhere else.
+   */
+  entryFrom?: string[] | undefined
+}
+
+/** One spliced template version, as a run view reports it. */
+export type RunInstanceView = {
+  /** Instance path: the reference task ids leading here, e.g. `check` or `review.deep`. */
+  path: string
+  templateId: string
+  templateName: string
+  templateVersion: number
 }
 
 /**
@@ -179,6 +227,8 @@ export type TaskView = {
   human?: boolean | undefined
   /** Who is accountable for this task, as the template declared it. */
   owner?: string | undefined
+  /** Instance path the task was spliced under; absent for the root template's own tasks. */
+  instance?: string | undefined
 }
 
 /** One run as read back from the session log. */
@@ -195,6 +245,8 @@ export type RunView = {
   tasks: TaskView[]
   /** Every gate currently holding the run, in task order; empty when none is open. */
   gates?: GateView[] | undefined
+  /** Template versions spliced into this run, one per instance path. */
+  instances?: RunInstanceView[] | undefined
 }
 
 /** Input for {@link PipelineService.createTemplate}. With `templateId`, the call appends a version. */

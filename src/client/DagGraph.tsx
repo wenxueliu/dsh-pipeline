@@ -46,10 +46,21 @@ export interface DagGraphTask {
   owner?: string | undefined
 }
 
+/** One spliced template version's nodes, drawn as a dashed frame behind them. */
+export interface DagGraphGroup {
+  id: string
+  /** Frame label, e.g. `fact-check · v2`. */
+  label: string
+  /** Node ids the frame encloses. */
+  taskIds: readonly string[]
+}
+
 /** Props of the graph. */
 export interface DagGraphProps {
   tasks: readonly DagGraphTask[]
   t: Translate
+  /** Spliced instances, drawn as labelled frames; absent for a hand-written graph. */
+  groups?: readonly DagGraphGroup[] | undefined
   /** Called with the task id when a node is activated. */
   onSelect?: ((id: string) => void) | undefined
   /** Node id drawn as selected. */
@@ -126,7 +137,7 @@ function layoutOf(tasks: readonly DagGraphTask[], direction: DagDirection): DagL
  * @param props - tasks, translator, and selection wiring.
  * @returns the interactive graph.
  */
-export function DagGraph({ tasks, t, onSelect, selected, exportName, note }: DagGraphProps) {
+export function DagGraph({ tasks, t, groups, onSelect, selected, exportName, note }: DagGraphProps) {
   const [direction, setDirection] = useState<DagDirection>('LR')
   const [zoom, setZoom] = useState(1)
   const [expanded, setExpanded] = useState(false)
@@ -135,6 +146,24 @@ export function DagGraph({ tasks, t, onSelect, selected, exportName, note }: Dag
   const rootRef = useRef<HTMLDivElement | null>(null)
 
   const layout = useMemo(() => layoutOf(tasks, direction), [tasks, direction])
+  // A group frames the nodes it contributed; the frame is a reading aid for the
+  // composition, not a scheduling boundary — the graph is one flat pipeline.
+  const groupBoxes = useMemo(() => {
+    return (groups ?? []).flatMap((group, index) => {
+      const nodes = group.taskIds.flatMap(id => {
+        const node = layout.nodes.find(item => item.id === id)
+        return node === undefined ? [] : [node]
+      })
+      if (nodes.length === 0) return []
+      const left = Math.min(...nodes.map(node => node.x)) - 12
+      // Extra headroom above the first node leaves room for the frame's label
+      // without shrinking the node spacing.
+      const top = Math.min(...nodes.map(node => node.y)) - 30
+      const right = Math.max(...nodes.map(node => node.x + NODE_WIDTH)) + 12
+      const bottom = Math.max(...nodes.map(node => node.y + NODE_HEIGHT)) + 12
+      return [{ id: group.id, label: group.label, x: left, y: top, width: right - left, height: bottom - top, tone: index % 3 }]
+    })
+  }, [groups, layout])
   const active = selected ?? inlineSelected
   const activeTask = tasks.find(task => task.id === active)
   const inspected = activeTask ?? tasks.find(task => task.id === hovered)
@@ -257,6 +286,18 @@ export function DagGraph({ tasks, t, onSelect, selected, exportName, note }: Dag
                 <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
               </marker>
             </defs>
+            {groupBoxes.length === 0 ? null : (
+              <g className="dsh-pipeline-dagGroups">
+                {groupBoxes.map(box => (
+                  <g key={box.id} className="dsh-pipeline-dagGroup" data-tone={box.tone}>
+                    <rect x={box.x} y={box.y} width={box.width} height={box.height} rx={12} className="dsh-pipeline-dagGroupBox" />
+                    <text x={box.x + 12} y={box.y + 16} className="dsh-pipeline-dagGroupLabel">
+                      {clip(box.label, 46)}
+                    </text>
+                  </g>
+                ))}
+              </g>
+            )}
             <g className="dsh-pipeline-dagEdges">
               {layout.edges.map(edge => {
                 const source = layout.nodes.find(node => node.id === edge.source)

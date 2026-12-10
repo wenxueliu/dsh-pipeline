@@ -193,21 +193,33 @@ export function ConfigView({ t, template, version, defaultProvider, maxTaskAttem
                   {nodes.map(({ task, resolved }) => (
                     <tr key={task.id}>
                       <td className="dsh-pipeline-mono">{task.id}</td>
-                      {FIELDS.map(field => {
-                        const entry = resolved[field]
-                        return (
-                          <td key={field}>
-                            {entry === undefined
-                              ? <span className="dsh-pipeline-configUnset">—</span>
-                              : (
-                                <span className="dsh-pipeline-configValue" data-layer={entry.layer}>
-                                  <span className="dsh-pipeline-mono">{String(entry.value)}</span>
-                                  <span className="dsh-pipeline-configLayer">{t(`config.layer.${entry.layer}`)}</span>
-                                </span>
-                              )}
+                      {task.subPipeline === undefined
+                        ? FIELDS.map(field => {
+                          const entry = resolved[field]
+                          return (
+                            <td key={field}>
+                              {entry === undefined
+                                ? <span className="dsh-pipeline-configUnset">—</span>
+                                : (
+                                  <span className="dsh-pipeline-configValue" data-layer={entry.layer}>
+                                    <span className="dsh-pipeline-mono">{String(entry.value)}</span>
+                                    <span className="dsh-pipeline-configLayer">{t(`config.layer.${entry.layer}`)}</span>
+                                  </span>
+                                )}
+                            </td>
+                          )
+                        })
+                        : (
+                          <td colSpan={FIELDS.length}>
+                            <span className="dsh-pipeline-configUnset">
+                              {t('task.subPipeline')} · {task.subPipeline.templateId}
+                              {' '}
+                              {task.subPipeline.version === undefined
+                                ? t('task.subPipelineCurrent')
+                                : fill(t('task.subPipelineVersion'), { version: task.subPipeline.version })}
+                            </span>
                           </td>
-                        )
-                      })}
+                        )}
                     </tr>
                   ))}
                 </tbody>
@@ -222,7 +234,7 @@ export function ConfigView({ t, template, version, defaultProvider, maxTaskAttem
           <p className="dsh-pipeline-sectionHint">{t('config.retryHint')}</p>
         </header>
         <ul className="dsh-pipeline-configLayers dsh-pipeline-retryList">
-          {nodes.map(({ task }) => {
+          {nodes.filter(({ task }) => task.subPipeline === undefined).map(({ task }) => {
             const retry = resolveNodeRetry(task, version?.defaults)
             const attempts = retry.maxAttempts
             const backoff = retry.backoffMs
@@ -277,7 +289,13 @@ export function configDocument(template: TemplateSummaryView, version: TemplateV
     ...version === undefined || version.defaults === undefined ? {} : { defaults: version.defaults },
     tasks: (version?.tasks ?? []).map(task => ({
       id: task.id,
-      do: task.do,
+      ...task.do === undefined ? {} : { do: task.do },
+      ...task.subPipeline === undefined ? {} : {
+        sub_pipeline: {
+          template_id: task.subPipeline.templateId,
+          ...task.subPipeline.version === undefined ? {} : { version: task.subPipeline.version },
+        },
+      },
       ...task.dependsOn.length === 0 ? {} : { depends_on: task.dependsOn },
       ...task.agent === undefined ? {} : { agent: task.agent },
       ...task.model === undefined ? {} : { model: task.model },

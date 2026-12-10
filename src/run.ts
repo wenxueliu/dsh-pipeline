@@ -562,8 +562,11 @@ export class DagRun {
     this.briefs.delete(state.task.id)
 
     const upstream = new Map<string, string>()
+    // Expansion publishes a dependency under the name its own template author
+    // wrote; a hand-written graph has no aliases and keys by the task id itself.
+    const names = state.task.upstreamNames
     for (const dependency of state.task.depends_on ?? []) {
-      upstream.set(dependency, this.stateOf(dependency)?.output ?? '')
+      upstream.set(names?.[dependency] ?? dependency, this.stateOf(dependency)?.output ?? '')
     }
     const prompt = renderTaskPrompt(state.task, this.options.params, upstream, brief)
 

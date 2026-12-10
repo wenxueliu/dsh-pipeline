@@ -137,6 +137,8 @@ async function mount(
     taskTimeoutMs: 30_000,
     maxTaskAttempts: overrides.maxTaskAttempts ?? 5,
     maxRetryBackoffMs: overrides.maxRetryBackoffMs ?? 0,
+    maxNestedDepth: 3,
+    maxExpandedTasks: 64,
   })
   const service = ctx.pipelines
   // A dispatch is one child Session; counting activations is the honest measure of

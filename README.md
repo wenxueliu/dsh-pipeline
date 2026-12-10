@@ -117,6 +117,19 @@ The storage notes above invite one misreading, so state it plainly: **a template
 
 So "don't create a new template" covers the **first two cases only** — it means "don't duplicate a template just to change an input or adjust one step", not "a template cannot be edited". Folding a SOP change into `params` makes one template behave according to whatever the caller passes; duplicating it into `tpl-2` scatters one scenario across templates nobody can tell apart, and past runs stop being findable through the template they came from.
 
+
+### Reusing a sequence: a template reference
+
+A task can reference another template version instead of carrying its own instruction:
+
+```json
+{ "id": "check", "sub_pipeline": { "template_id": "fact-check", "version": 2 }, "depends_on": ["draft"] }
+```
+
+At run start the referenced tasks are spliced into the same graph under `<reference>.<task>` ids, and the run executes **one flat pipeline** — no child run, no second lifecycle. The reference's dependencies feed the spliced graph's first tasks; the reference's dependents wait for its last tasks. Those first tasks receive the actual upstream outputs as `input.entry`, while every spliced task still reads its own template's upstream ids, so the reused instruction does not have to know the caller's graph. The whole graph shares the run's `params`.
+
+`retry`, `human`, `owner`, `output`, and the runtime fields cannot be set on a reference: declare them on the referenced template's tasks. Omit `version` to pin whatever the target serves when the run starts; the run records the resolved versions and its entire expansion, so later versions never rewrite what a finished or resumed run did. The host bounds the composition with `maxNestedDepth` (3) and `maxExpandedTasks` (128); cycles, archived targets, and missing versions are refused before the run starts. See [ADR 0008](docs/adr/0008-a-reference-is-expanded-when-the-run-starts.md).
+
 ### A real example
 
 Create a three-step article pipeline (once; it stays available afterwards):
@@ -367,6 +380,7 @@ Both a template version and a run are drawn as a layered dependency graph:
 - **Layered layout** — roots on the first level, every edge pointing to a later level, so the picture reads left-to-right (or top-to-bottom) with no crossings inside a level. Fan-out and fan-in both render.
 - **State is never colour alone** — every node carries a glyph (`○` pending, `◐` running, `●` done, `✕` failed, `⤼` skipped) and its localized label. Edges take the running style (a moving dash) when their target is in flight.
 - **Toolbar** — flip between horizontal and vertical layout, zoom in/out (35 %–180 %), reset, fullscreen, and export the graph as a PNG.
+- **Instance frames** — a spliced template's nodes sit inside a dashed frame labelled with the reference path (`check → fact-check · v2`). The frame is a reading aid for reuse, not a scheduling boundary: the run is one flat pipeline.
 - **Node detail** — clicking a node opens a side panel with its id, state, dependencies, instruction, output or error. In a run detail the same click highlights the task's table row.
 
 ![State is never colour alone: each of the six states carries a glyph and a localized label, so it survives a greyscale screenshot](docs/diagrams/states.en.svg)
@@ -435,7 +449,7 @@ dsh-pipeline is a port of harness_framework, but **only the scheduling core was 
 | ChangeSet / incremental invalidation | ✅ | ❌ |
 | Dynamic task proposals | ✅ proposal protocol | ❌ |
 | Workspace isolation | ✅ worktree / controlled copy | ❌ uses the caller's cwd |
-| fan-in | ⚠️ limited | ❌ |
+| fan-in | ⚠️ limited | ⚠️ only as a consequence of a reference's several leaves; no fan-in modes |
 
 In one sentence: **a working DAG executor with the reliability core in place, not a full orchestration control plane.** Retry, resume, human gates, and a failure taxonomy now share one state model — a task owns attempts, each attempt owns a classified envelope, a resume adopts finished outputs into a new run, and a gate hands one node's output to a person who can approve it or send it back into a new round. What is still missing is budgets and circuit breakers, and the collaboration layer (proposals / change sets / automatic evaluation).
 
@@ -469,8 +483,10 @@ All three were found by measurement; keep them when changing this code:
 
 ## Known limitations
 
-- No approval, output validation, failure rollback, pause/resume, budgets, or fan-in modes. Retry is opt-in and bounded: without an authored `retry` policy a task is tried once, and a task that uses up its attempts skips its transitive dependents. See the capability comparison above for the full gap against harness_framework.
+- No approval, output validation, failure rollback, pause/resume, budgets, or conditional routing. Retry is opt-in and bounded: without an authored `retry` policy a task is tried once, and a task that uses up its attempts skips its transitive dependents. See the capability comparison above for the full gap against harness_framework.
 - A retried attempt starts a **fresh child Session**, so it cannot build on what the failed attempt did. A node that must recover work in place has to be split into two tasks.
+- A template reference takes **no arguments of its own**: every spliced instance shares the run's `params`. Two uses that need different inputs must get them from different upstream tasks, or be separate runs. A reference also has no unit-level retry or gate — the referenced tasks keep their own.
+- The expanded graph is **static**: a task's instruction may adapt to its input, but the graph cannot take a different shape based on content.
 - Tasks execute as child Sessions of the calling agent's root, with `delivery: 'caller'`: no completion notification reaches the model, so progress is poll-only.
 - - An archived template is out of the working set: `pipeline_run` `start` and `pipeline_template` `create` both fail with `PIPELINE_TEMPLATE_ARCHIVED` until it is unarchived. Runs recorded before the archive keep their history and stay readable.
 - A run that was still `running` when the process stopped reads back as `interrupted` from the tools. It never resumes on its own; `abort` — or, at startup, the catalog repair — closes it by recording the remaining tasks as skipped and the run as `aborted`, and those tasks carry a `CASCADE` envelope so a stopped run has the same failure vocabulary as a failed one. The Session panel reads the projection, which carries no liveness, so such a run keeps showing as running there until `abort` records the terminal state.

@@ -17,6 +17,7 @@ import type { PreviewPanelProps } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
 import { fill } from './locales.ts'
+import { readTaskDefinition } from './wire.ts'
 import type { StagedPreviewView, TaskDefinitionView } from './wire.ts'
 
 /** The pane's load state. */
@@ -117,13 +118,16 @@ export function PreviewPanel({ t, sessionId }: PreviewPanelProps) {
  */
 export function previewTasks(preview: StagedPreviewView): DagGraphTask[] {
   return preview.draft.tasks.map(task => {
-    const routing = [task.agent, task.model].filter((value): value is string => value !== undefined).join(' · ')
+    const reference = task.subPipeline
+    const routing = reference === undefined
+      ? [task.agent, task.model].filter((value): value is string => value !== undefined).join(' · ')
+      : `splices ${reference.templateId}${reference.version === undefined ? '' : ` v${String(reference.version)}`}`
     return {
       id: task.id,
       status: 'pending',
       dependsOn: task.dependsOn,
       ...routing === '' ? {} : { subtitle: routing },
-      detail: task.do,
+      detail: reference === undefined ? task.do : `Splices ${reference.templateId} into this graph when the run starts.`,
       instruction: task.output ?? firstLine(task),
     }
   })
@@ -134,7 +138,7 @@ export function previewTasks(preview: StagedPreviewView): DagGraphTask[] {
  * @returns its instruction's first line, for a node's subtitle.
  */
 function firstLine(task: TaskDefinitionView): string {
-  return task.do.split('\n', 1)[0] ?? ''
+  return (task.do ?? '').split('\n', 1)[0] ?? ''
 }
 
 /**
@@ -172,19 +176,8 @@ export function readPreview(value: unknown): StagedPreviewView | undefined {
   const version = typeof targetRecord.version === 'number' ? targetRecord.version : 1
   const tasks: TaskDefinitionView[] = []
   for (const entry of draftRecord.tasks) {
-    if (typeof entry !== 'object' || entry === null) continue
-    const task = entry as Record<string, unknown>
-    if (typeof task.id !== 'string' || typeof task.do !== 'string') continue
-    tasks.push({
-      id: task.id,
-      do: task.do,
-      dependsOn: Array.isArray(task.depends_on)
-        ? task.depends_on.filter((id): id is string => typeof id === 'string')
-        : [],
-      ...typeof task.agent === 'string' ? { agent: task.agent } : {},
-      ...typeof task.model === 'string' ? { model: task.model } : {},
-      ...typeof task.output === 'string' ? { output: task.output } : {},
-    })
+    const task = readTaskDefinition(entry)
+    if (task !== undefined) tasks.push(task)
   }
   if (tasks.length === 0) return undefined
   return {

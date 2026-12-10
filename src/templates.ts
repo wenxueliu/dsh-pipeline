@@ -19,10 +19,19 @@ export const retryPolicySchema = z.object({
   maxBackoffMs: z.number().int().min(0).max(600_000).optional(),
 }).strict()
 
+/** One template reference: a task that splices another version into the graph. */
+export const subPipelineSchema = z.object({
+  templateId: z.string().trim().min(1).max(80),
+  version: z.number().int().positive().optional(),
+}).strict()
+
 /** One task definition as stored. */
 export const taskDefinitionSchema = z.object({
   id: z.string().trim().min(1).max(80),
-  do: z.string().trim().min(1).max(4000),
+  // Exactly one of `do` and `subPipeline` is declared; the graph validator
+  // enforces the pairing because a zod union would only report one path.
+  do: z.string().trim().min(1).max(4000).optional(),
+  subPipeline: subPipelineSchema.optional(),
   depends_on: z.array(z.string().trim().min(1).max(80)).max(63).optional(),
   agent: z.string().trim().min(1).max(80).optional(),
   model: z.string().trim().min(1).max(120).optional(),
@@ -89,12 +98,13 @@ export type TemplateVersion = z.infer<typeof templateVersionSchema>
 /** The template catalog domain. */
 export const templatesDomain = defineDomain({
   name: 'dsh_pipeline_templates',
-  // 6: a task may declare `owner`, the person accountable for it.
-  version: 6,
+  // 7: a task may reference another template version instead of carrying a `do`.
+  version: 7,
   // v1 rows lack `defaults` and the new task fields; v1/v2 lack the lifecycle
-  // fields, v3 the retry policy, v4 the human gate, v5 the task owner. All of
-  // them are optional, so older rows stay readable unchanged.
-  compatibleVersions: [1, 2, 3, 4, 5],
+  // fields, v3 the retry policy, v4 the human gate, v5 the task owner, v6 the
+  // sub-pipeline reference. All of them are optional, so older rows stay
+  // readable unchanged.
+  compatibleVersions: [1, 2, 3, 4, 5, 6],
   tables: { templates: domainTable<string, TemplateRecord>(templateRecordSchema) },
 })
 
@@ -152,6 +162,22 @@ export function validateTemplate(tasks: readonly TaskDefinition[]): string[] {
     indexOf.set(task.id, index)
   })
   tasks.forEach((task, index) => {
+    const hasDo = task.do !== undefined && task.do.trim() !== ''
+    const hasReference = task.subPipeline !== undefined
+    if (hasDo && hasReference) {
+      violations.push(`tasks[${String(index)}]: declare either \`do\` or \`subPipeline\`, not both`)
+    } else if (!hasDo && !hasReference) {
+      violations.push(`tasks[${String(index)}]: needs a \`do\` instruction or a \`subPipeline\` reference`)
+    }
+    // A reference has no node of its own in the executed graph, so settings that
+    // describe how a child Session runs have nowhere to land. Rejecting them is
+    // kinder than silently dropping an author's retry or gate.
+    if (hasReference) {
+      for (const field of ['agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset', 'output', 'retry', 'owner', 'human'] as const) {
+        if (task[field] === undefined) continue
+        violations.push(`tasks[${String(index)}].${field}: a sub-pipeline reference cannot set \`${field}\`; declare it on the referenced template's tasks`)
+      }
+    }
     for (const [edge, dependency] of (task.depends_on ?? []).entries()) {
       const where = `tasks[${String(index)}].depends_on[${String(edge)}]`
       if (dependency === task.id) {

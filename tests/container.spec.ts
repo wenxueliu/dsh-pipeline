@@ -377,6 +377,8 @@ async function mountedFixture(): Promise<MountedFixture> {
     taskTimeoutMs: 30_000,
     maxTaskAttempts: 5,
     maxRetryBackoffMs: 30_000,
+    maxNestedDepth: 3,
+    maxExpandedTasks: 64,
   })
   const service = ctx.pipelines
   return {

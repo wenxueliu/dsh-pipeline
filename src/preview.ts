@@ -85,10 +85,16 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
   lines.push('| # | Task | Owner | Depends on | Runs on | Expected output | Gate |')
   lines.push('|---|---|---|---|---|---|---|')
   draft.tasks.forEach((task, index) => {
-    const runsOn = [task.agent, task.model].filter((value): value is string => value !== undefined).join(' / ')
+    const reference = task.subPipeline
+    const runsOn = reference === undefined
+      ? [task.agent, task.model].filter((value): value is string => value !== undefined).join(' / ')
+      : `splices \`${reference.templateId}\`${reference.version === undefined ? ' (current)' : ` v${String(reference.version)}`}`
+    const instruction = reference === undefined
+      ? escapeCell((task.do ?? '').split('\n', 1)[0] ?? '')
+      : `→ \`${reference.templateId}\` — tasks join the graph at run start`
     const row = [
       String(index + 1),
-      `\`${task.id}\`: ${escapeCell(task.do.split('\n', 1)[0] ?? '')}`,
+      `\`${task.id}\`: ${instruction}`,
       task.owner === undefined ? '—' : escapeCell(task.owner),
       task.depends_on === undefined || task.depends_on.length === 0 ? '—' : task.depends_on.map(id => `\`${id}\``).join(', '),
       runsOn === '' ? 'template default' : runsOn,
@@ -97,6 +103,11 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
     ]
     lines.push(`| ${row.join(' | ')} |`)
   })
+  const references = draft.tasks.filter(task => task.subPipeline !== undefined)
+  if (references.length > 0) {
+    lines.push('')
+    lines.push(`**Nested pipelines.** ${references.map(task => `\`${task.id}\``).join(', ')} splice another template version into this one when a run starts: the referenced tasks become ordinary nodes of the same run, under \`<reference id>.<task>\` ids, and the reference node itself runs nothing. A spliced template sees the run's parameters and, at its entry tasks, the outputs of the tasks the reference depends on. The run records the resolved versions, so retries, re-entry, and resume execute the same graph.`)
+  }
   const edges = edgesOf(draft.tasks)
   if (edges.length > 0) {
     lines.push('')

@@ -20,6 +20,7 @@ import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { PipelineError } from './errors.ts'
 import { agentOptionsOf, resolveTaskConfig, toTaskRuntimeConfig } from './config.ts'
+import { expandVersion, rehydrateExpansion } from './expand.ts'
 import type { ResolvedTaskConfig, TaskRuntimeConfig } from './config.ts'
 import { ABORTED, EMPTY_OUTPUT, RUNTIME_UNAVAILABLE, classifyFailure, cascadeFailure, loopFailure } from './failure.ts'
 import { askGateDecision } from './gate.ts'
@@ -34,7 +35,7 @@ import { DagRun } from './run.ts'
 import type { GateDecision, OpenGate, TaskAdoption, TaskOutcome, TaskSeed, TaskTransition } from './run.ts'
 import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
 import type { RunIndexRecord } from './run-index.ts'
-import type { TaskRetryRecord } from './records.ts'
+import type { ExpansionSnapshot, TaskRetryRecord } from './records.ts'
 import { buildTemplateRecord, issueMessages, latestVersionAt, matchesFilter, taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
 import { gateWarning, outputWarning, parallelWarning, renderDraftMarkdown } from './preview.ts'
@@ -89,7 +90,15 @@ export interface Config {
   maxTaskAttempts: number
   /** Hard cap on any single backoff, in milliseconds. */
   maxRetryBackoffMs: number
+  /** Maximum reference nesting below the run's own template; 0 forbids references. */
+  maxNestedDepth: number
+  /** Maximum tasks an expansion may produce. */
+  maxExpandedTasks: number
 }
+
+/** The catalog as expansion reads it: archived rows included, versions immutable. */
+const templateLookup = (templates: { get(id: string): TemplateRecord | undefined }) =>
+  (id: string): TemplateRecord | undefined => templates.get(id)
 
 const TASK_LIST_LIMIT = 64
 const createInputSchema = zod.object({
@@ -120,6 +129,12 @@ interface LaunchPlan {
    * driven from the state the Session log recorded.
    */
   reenter?: { runId: string; initial: ReadonlyMap<string, TaskSeed> } | undefined
+  /**
+   * The exact flat graph a resumed or re-entered run executed. Present only when
+   * the run's template referenced another one; a fresh run expands from the
+   * catalog instead.
+   */
+  expansion?: ExpansionSnapshot | undefined
 }
 
 /** The pipeline service. */
@@ -133,6 +148,8 @@ export class PipelineService extends Service {
     taskTimeoutMs: z.number().default(7_200_000),
     maxTaskAttempts: z.number().default(5),
     maxRetryBackoffMs: z.number().default(30_000),
+    maxNestedDepth: z.number().default(3),
+    maxExpandedTasks: z.number().default(128),
   })
 
   private readonly resolved: Config
@@ -176,6 +193,8 @@ export class PipelineService extends Service {
     const taskTimeoutMs = config.taskTimeoutMs ?? 7_200_000
     const maxTaskAttempts = config.maxTaskAttempts ?? 5
     const maxRetryBackoffMs = config.maxRetryBackoffMs ?? 30_000
+    const maxNestedDepth = config.maxNestedDepth ?? 3
+    const maxExpandedTasks = config.maxExpandedTasks ?? 128
     if (!Number.isSafeInteger(maxConcurrentTasks) || maxConcurrentTasks < 1) {
       throw new Error(`dsh-pipeline: maxConcurrentTasks must be a positive integer, got ${String(maxConcurrentTasks)}`)
     }
@@ -188,7 +207,21 @@ export class PipelineService extends Service {
     if (!Number.isFinite(maxRetryBackoffMs) || maxRetryBackoffMs < 0) {
       throw new Error(`dsh-pipeline: maxRetryBackoffMs must be a non-negative number, got ${String(maxRetryBackoffMs)}`)
     }
-    this.resolved = { defaultProvider: config.defaultProvider ?? 'spawn', maxConcurrentTasks, taskTimeoutMs, maxTaskAttempts, maxRetryBackoffMs }
+    if (!Number.isSafeInteger(maxNestedDepth) || maxNestedDepth < 0 || maxNestedDepth > 8) {
+      throw new Error(`dsh-pipeline: maxNestedDepth must be an integer between 0 and 8, got ${String(maxNestedDepth)}`)
+    }
+    if (!Number.isSafeInteger(maxExpandedTasks) || maxExpandedTasks < 1) {
+      throw new Error(`dsh-pipeline: maxExpandedTasks must be a positive integer, got ${String(maxExpandedTasks)}`)
+    }
+    this.resolved = {
+      defaultProvider: config.defaultProvider ?? 'spawn',
+      maxConcurrentTasks,
+      taskTimeoutMs,
+      maxTaskAttempts,
+      maxRetryBackoffMs,
+      maxNestedDepth,
+      maxExpandedTasks,
+    }
     this.retryCeiling = { maxAttempts: maxTaskAttempts, maxBackoffMs: maxRetryBackoffMs }
   }
 
@@ -241,6 +274,9 @@ export class PipelineService extends Service {
     if (existing?.archived === true) {
       violations.push(`template_id: "${existing.id}" is archived; unarchive it before appending a version`)
     }
+    // A reference is checked against the live catalog here: unknown/archived
+    // targets, missing versions, cycles, depth, and the expanded size.
+    violations.push(...this.inspectExpansion(parsed.tasks, parsed.defaults, parsed.templateId, existing, parsed.name, target.version))
     // Provider capability is checked here, not only when a run starts: a template
     // the host cannot honour should never reach the catalog in the first place.
     for (const task of parsed.tasks) violations.push(...this.inspectTaskConfig(task, parsed.defaults))
@@ -251,12 +287,65 @@ export class PipelineService extends Service {
   }
 
   /**
+   * Expand a proposed version as a probe, so authoring refuses a composition the
+   * catalog cannot execute: unknown or archived targets, missing versions,
+   * reference cycles, nesting deeper than the host allows, or a graph larger
+   * than the expansion budget.
+   *
+   * The probe carries the version being proposed, so appending a version that
+   * would close a cycle against the stored catalog is caught before the write.
+   * @param tasks - the proposed task graph.
+   * @param defaults - the proposed version defaults.
+   * @param templateId - the template being appended to; absent for a new one.
+   * @param existing - the stored template, absent for a new one.
+   * @param name - the template name, for the probe.
+   * @param versionNumber - the version the draft would become.
+   * @returns path-qualified violations; empty when the composition is sound.
+   */
+  private inspectExpansion(
+    tasks: readonly TaskDefinition[],
+    defaults: TaskDefaultsView | undefined,
+    templateId: string | undefined,
+    existing: TemplateRecord | undefined,
+    name: string,
+    versionNumber: number,
+  ): string[] {
+    if (!tasks.some(task => task.subPipeline !== undefined)) return []
+    const version = {
+      version: versionNumber,
+      tasks: [...tasks],
+      createdAt: Date.now(),
+      ...defaults === undefined ? {} : { defaults },
+    }
+    const probe: TemplateRecord = {
+      // A new template has no id yet, so the probe's id can never be referenced;
+      // an append uses the real id, which is what makes a cycle visible.
+      id: templateId ?? `probe-${randomUUID()}`,
+      name,
+      versions: [...existing?.versions ?? [], version],
+      currentVersion: versionNumber,
+    }
+    const result = expandVersion(probe, version, templateLookup(this.domain.table('templates')), this.expansionLimits)
+    return result.ok ? [] : result.violations
+  }
+
+  /**
+   * The host's expansion bounds, read fresh from config.
+   */
+  private get expansionLimits(): { maxDepth: number; maxTasks: number } {
+    return { maxDepth: this.resolved.maxNestedDepth, maxTasks: this.resolved.maxExpandedTasks }
+  }
+
+  /**
    * Resolve one task's runtime and report what the host cannot honour.
    * @param task - the authored task.
    * @param defaults - the version's defaults, if any.
    * @returns path-qualified capability violations; empty when the task is runnable.
    */
   private inspectTaskConfig(task: TaskDefinition, defaults: TaskDefaultsView | undefined): string[] {
+    // A reference starts no child Session; its targets' providers are checked by
+    // the run's expansion preflight instead.
+    if (task.subPipeline !== undefined) return []
     const resolved = toTaskRuntimeConfig(resolveTaskConfig(task, {
       defaultProvider: this.resolved.defaultProvider,
       ...defaults === undefined ? {} : { defaults },
@@ -294,6 +383,19 @@ export class PipelineService extends Service {
           `pipeline template "${existing.id}" is archived; unarchive it with pipeline_template action "unarchive" before appending a version`,
           'PIPELINE_TEMPLATE_ARCHIVED',
         )
+      }
+      // A reference is checked before anything is written: a template that names
+      // a missing, archived, cyclic, or too-deep composition is rejected here.
+      const reference = this.inspectExpansion(
+        parsed.data.tasks,
+        parsed.data.defaults,
+        parsed.data.templateId,
+        existing,
+        parsed.data.name,
+        existing === undefined ? 1 : existing.currentVersion + 1,
+      )
+      if (reference.length > 0) {
+        throw new PipelineError(reference.join('; '), 'PIPELINE_TEMPLATE_INVALID', { violations: reference })
       }
       // Refuse a template no run could start. The same check runs at run start,
       // but a catalog entry that can never execute is worse than a rejected create.
@@ -479,6 +581,21 @@ export class PipelineService extends Service {
         'PIPELINE_TEMPLATE_NOT_FOUND',
       )
     }
+    // A run that expanded its template resumes against that recorded graph, not
+    // against what today's catalog would expand to: the expansion is the run's
+    // actual input, and the adopted outputs belong to it.
+    let graphTasks: readonly TaskDefinition[] = version.tasks
+    if (predecessor.expansion !== undefined) {
+      const rehydrated = rehydrateExpansion(predecessor.expansion, templateLookup(this.domain.table('templates')))
+      if (!rehydrated.ok) {
+        throw new PipelineError(
+          `run ${request.runId} cannot be resumed: ${rehydrated.violations[0] ?? 'its expanded graph is no longer rebuildable'}`,
+          'PIPELINE_RUN_NOT_RESUMABLE',
+          { violations: rehydrated.violations },
+        )
+      }
+      graphTasks = rehydrated.tasks.map(task => task.definition)
+    }
     const decision = planResume(
       {
         runId: predecessor.runId,
@@ -491,7 +608,7 @@ export class PipelineService extends Service {
           ...task.output === undefined ? {} : { output: task.output },
         })),
       },
-      version.tasks,
+      graphTasks,
       request.params === undefined ? predecessor.params : request.params,
       predecessor.templateVersion,
     )
@@ -515,6 +632,7 @@ export class PipelineService extends Service {
       ...request.agent === undefined ? {} : { provider: request.agent },
       resumedFrom: predecessor.runId,
       adopt,
+      ...predecessor.expansion === undefined ? {} : { expansion: predecessor.expansion },
     })
   }
 
@@ -550,23 +668,42 @@ export class PipelineService extends Service {
    */
   private async launch(agent: Agent, plan: LaunchPlan): Promise<RunView> {
     const { record, version } = plan
-    // Resolve every task's child configuration once, before anything starts, so a
-    // provider or capability that cannot honour the template rejects the whole run
-    // instead of failing one node halfway through.
+    // The run executes one flat graph. A fresh run expands its template here; a
+    // resume or re-entry rebuilds the exact graph the run already recorded,
+    // instead of asking today's catalog what the composition should be.
+    const tables = this.domain.table('templates')
+    const expanded = plan.expansion === undefined
+      ? expandVersion(record, version, templateLookup(tables), this.expansionLimits)
+      : rehydrateExpansion(plan.expansion, templateLookup(tables))
+    if (!expanded.ok) {
+      throw new PipelineError(
+        `template "${record.id}" cannot be expanded: ${expanded.violations[0] ?? 'invalid composition'}`,
+        'PIPELINE_SUBPIPELINE_INVALID',
+        { violations: expanded.violations },
+      )
+    }
+    const graph = expanded.tasks
+    const instances = expanded.instances
+    // Each spliced task resolves its runtime against its own template version's
+    // defaults; the run-level provider override still applies to every task.
+    const defaultsByInstance = new Map<string, TaskDefaultsView | undefined>([['', version.defaults]])
+    for (const instance of instances) defaultsByInstance.set(instance.path, instance.defaults)
     const configs = new Map<string, ResolvedTaskConfig>()
     const runtimes = new Map<string, TaskRuntimeConfig>()
     const retries = new Map<string, ResolvedRetry>()
-    for (const task of version.tasks) {
-      const resolved = resolveTaskConfig(task, {
+    for (const task of graph) {
+      const definition = task.definition
+      const defaults = defaultsByInstance.get(task.instance)
+      const resolved = resolveTaskConfig(definition, {
         defaultProvider: this.resolved.defaultProvider,
-        ...version.defaults === undefined ? {} : { defaults: version.defaults },
+        ...defaults === undefined ? {} : { defaults },
         ...plan.provider === undefined ? {} : { runProvider: plan.provider },
       })
-      configs.set(task.id, resolved)
+      configs.set(definition.id, resolved)
       const runtime = toTaskRuntimeConfig(resolved)
-      runtimes.set(task.id, runtime)
-      retries.set(task.id, resolveRetry(task.retry, version.defaults?.retry, this.retryCeiling))
-      this.assertProviderSupports(runtime, task.id)
+      runtimes.set(definition.id, runtime)
+      retries.set(definition.id, resolveRetry(definition.retry, defaults?.retry, this.retryCeiling))
+      this.assertProviderSupports(runtime, definition.id)
     }
     const session = agent.session
     const reenter = plan.reenter
@@ -578,7 +715,7 @@ export class PipelineService extends Service {
     // session tree instead of as loose siblings under the root. A single-task run
     // needs none: its one child already reads unambiguously. A resumed run counts
     // only the tasks it will actually execute — the adopted ones start no child.
-    const dispatched = version.tasks.filter(task => plan.adopt?.has(task.id) !== true).length
+    const dispatched = graph.filter(task => plan.adopt?.has(task.definition.id) !== true).length
     // A re-entry starts no container: the one the run began with is a durable
     // Session whose live activation died with the old process, and minting a
     // second one would give the run two anchors. Its tasks nest under the root
@@ -594,61 +731,74 @@ export class PipelineService extends Service {
     const parentOfTask = (): Agent => this.liveContainer(container) ?? root
 
     const recordedRetry = retryRecord(retries)
+    const instanceViews = instances.map(instance => ({
+      path: instance.path,
+      templateId: instance.templateId,
+      templateName: instance.templateName,
+      templateVersion: instance.templateVersion,
+    }))
     if (reenter === undefined) {
       appendPluginRecord(session, 'plugin:dsh-pipeline/run', {
-      version: 1,
-      runId,
-      templateId: record.id,
-      templateVersion: version.version,
-      ...plan.params === undefined ? {} : { params: plan.params },
-      // The resolved configuration, so the run remains reproducible from its own
-      // log even after the template gains a newer version.
-      config: Object.fromEntries([...configs].map(([id, resolved]) => [id, toTaskRuntimeConfig(resolved)])),
-      // The resolved retry policy, for the same reason: raising or removing it in
-      // a later version must not rewrite what this run actually did. A task that
-      // authored nothing is omitted, which reads unambiguously as "tried once".
-      ...recordedRetry === undefined ? {} : { retry: recordedRetry },
-      ...container === undefined ? {} : { containerSessionId: container.sessionId },
-      ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
+        version: 1,
+        runId,
+        templateId: record.id,
+        templateVersion: version.version,
+        ...plan.params === undefined ? {} : { params: plan.params },
+        // The resolved configuration, so the run remains reproducible from its own
+        // log even after the template gains a newer version.
+        config: Object.fromEntries([...configs].map(([id, resolved]) => [id, toTaskRuntimeConfig(resolved)])),
+        // The resolved retry policy, for the same reason: raising or removing it in
+        // a later version must not rewrite what this run actually did. A task that
+        // authored nothing is omitted, which reads unambiguously as "tried once".
+        ...recordedRetry === undefined ? {} : { retry: recordedRetry },
+        ...container === undefined ? {} : { containerSessionId: container.sessionId },
+        ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
+        // Present only when a template was spliced in; the run appends and reads
+        // this graph, never the catalog, for the rest of its life.
+        ...expanded.snapshot === undefined ? {} : { expansion: expanded.snapshot },
       })
-      for (const task of version.tasks) {
-        const title = taskTitle(task.do)
-        const runtime = runtimes.get(task.id)
+      for (const task of graph) {
+        const definition = task.definition
+        const title = taskTitle(definition.do ?? definition.id)
+        const runtime = runtimes.get(definition.id)
         appendPluginRecord(session, 'plugin:dsh-pipeline/task', {
           version: 1,
           runId,
-          taskId: task.id,
+          taskId: definition.id,
           status: 'pending',
           ...title === '' ? {} : { title },
           // Always written, empty included, so a task's edges are never mistaken
           // for a row recorded before edges existed.
-          dependsOn: [...(task.depends_on ?? [])],
+          dependsOn: [...(definition.depends_on ?? [])],
           // The provider the child will actually start with, not just the authored
           // override, so the panel names the same provider the run used.
           ...runtime === undefined ? {} : { agent: runtime.provider },
           ...runtime?.model === undefined ? {} : { model: runtime.model },
           ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
-          ...task.human === true ? { human: true } : {},
-          ...task.owner === undefined ? {} : { owner: task.owner },
+          ...definition.human === true ? { human: true } : {},
+          ...definition.owner === undefined ? {} : { owner: definition.owner },
+          ...task.instance === '' ? {} : { instance: task.instance },
         })
       }
     }
     // The catalog row exists before the first task runs, so the global panel can
     // show a run — and its whole graph — from the moment the call returns.
     const startedAt = Date.now()
-    const tasks = version.tasks.map(task => {
-      const title = taskTitle(task.do)
-      const runtime = runtimes.get(task.id)
+    const tasks = graph.map(task => {
+      const definition = task.definition
+      const title = taskTitle(definition.do ?? definition.id)
+      const runtime = runtimes.get(definition.id)
       return {
-        id: task.id,
+        id: definition.id,
         status: 'pending' as const,
         ...title === '' ? {} : { title },
-        depends_on: [...(task.depends_on ?? [])],
+        depends_on: [...(definition.depends_on ?? [])],
         ...runtime === undefined ? {} : { agent: runtime.provider },
         ...runtime?.model === undefined ? {} : { model: runtime.model },
         ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
-        ...task.human === true ? { human: true } : {},
-        ...task.owner === undefined ? {} : { owner: task.owner },
+        ...definition.human === true ? { human: true } : {},
+        ...definition.owner === undefined ? {} : { owner: definition.owner },
+        ...task.instance === '' ? {} : { instance: task.instance },
       }
     })
     const index: RunIndexRecord = {
@@ -665,6 +815,7 @@ export class PipelineService extends Service {
       tasks,
       ...container === undefined ? {} : { containerSessionId: container.sessionId },
       ...plan.resumedFrom === undefined ? {} : { resumedFrom: plan.resumedFrom },
+      ...instanceViews.length === 0 ? {} : { instances: instanceViews },
     }
 
     if (reenter === undefined) {
@@ -672,7 +823,7 @@ export class PipelineService extends Service {
       this.persistIndex(runId)
     }
     const dag = new DagRun({
-      tasks: version.tasks,
+      tasks: graph.map(task => task.definition),
       ...plan.params === undefined ? {} : { params: plan.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
       ...plan.adopt === undefined ? {} : { adopt: plan.adopt },
@@ -707,7 +858,7 @@ export class PipelineService extends Service {
           })
         }
       },
-      askGate: gate => this.askGate(session, root, gate),
+      askGate: gate => this.askGate(session, runId, root, gate),
       onGateSettled: (gate, decision, resetTasks) => {
         this.record(() => {
           appendPluginRecord(session, 'plugin:dsh-pipeline/gate', {
@@ -926,6 +1077,7 @@ export class PipelineService extends Service {
       version,
       ...run.params === undefined ? {} : { params: run.params },
       reenter: { runId, initial },
+      ...run.expansion === undefined ? {} : { expansion: run.expansion },
     })
     return this.live.get(runId)
   }
@@ -937,14 +1089,16 @@ export class PipelineService extends Service {
    * takes. Every failure is swallowed into "nobody decided": a gate that could
    * not be asked stays open for the tool path, and is never released by default.
    * @param session - the Session that owns the run.
+   * @param runId - the run holding the gate; names the right task list when one
+   *   Session holds more than one run.
    * @param root - its live root agent, which is the only caller the seam accepts.
    * @param gate - the gate to settle.
    * @returns the person's decision, or `undefined` when no card could settle it.
    */
-  private async askGate(session: Session, root: Agent, gate: OpenGate): Promise<GateDecision | undefined> {
+  private async askGate(session: Session, runId: string, root: Agent, gate: OpenGate): Promise<GateDecision | undefined> {
     const titles = new Map<string, string>()
     for (const task of this.projection.stateOf(session).runs
-      .find(run => run.tasks.some(item => item.id === gate.taskId))?.tasks ?? []) {
+      .find(run => run.runId === runId)?.tasks ?? []) {
       if (task.title !== undefined) titles.set(task.id, task.title)
     }
     try {
@@ -1018,7 +1172,7 @@ export class PipelineService extends Service {
    */
   listRuns(agent: Agent): RunView[] {
     const state = this.projection.stateOf(agent.session)
-    return [...state.runs].reverse().map(run => withPresentedGates(withLiveness(run, this.live.has(run.runId)), this.live.get(run.runId)?.dag))
+    return [...state.runs].reverse().map(run => withPresentedGates(withLiveness(publicRun(run), this.live.has(run.runId)), this.live.get(run.runId)?.dag))
   }
 
   /**
@@ -1066,6 +1220,8 @@ export class PipelineService extends Service {
     taskTimeoutMs: number
     maxTaskAttempts: number
     maxRetryBackoffMs: number
+    maxNestedDepth: number
+    maxExpandedTasks: number
   } {
     return {
       defaultProvider: this.resolved.defaultProvider,
@@ -1073,6 +1229,8 @@ export class PipelineService extends Service {
       taskTimeoutMs: this.resolved.taskTimeoutMs,
       maxTaskAttempts: this.resolved.maxTaskAttempts,
       maxRetryBackoffMs: this.resolved.maxRetryBackoffMs,
+      maxNestedDepth: this.resolved.maxNestedDepth,
+      maxExpandedTasks: this.resolved.maxExpandedTasks,
     }
   }
 
@@ -1229,7 +1387,7 @@ export class PipelineService extends Service {
   private runView(session: Session, runId: string): RunView {
     const run = this.projection.stateOf(session).runs.find(item => item.runId === runId)
     if (run === undefined) throw new PipelineError(`unknown pipeline run "${runId}"`, 'PIPELINE_RUN_NOT_FOUND')
-    return withPresentedGates(withLiveness(run, this.live.has(runId)), this.live.get(runId)?.dag)
+    return withPresentedGates(withLiveness(publicRun(run), this.live.has(runId)), this.live.get(runId)?.dag)
   }
 
   /**
@@ -1603,16 +1761,44 @@ function retryRecord(retries: ReadonlyMap<string, ResolvedRetry>): Record<string
 }
 
 /**
+ * Strip the host-only expansion snapshot from a run the caller may see.
+ *
+ * The snapshot is how a resume rebuilds the graph; the tool and the browser only
+ * need `instances`, so returning the whole structure would bury a run's tasks
+ * under the graph itself.
+ * @param run - the projected run.
+ * @returns the run as the tools and the browser read it.
+ */
+function publicRun(run: ProjectedRun): Omit<ProjectedRun, 'expansion'> {
+  const { expansion: _expansion, ...view } = run
+  return view
+}
+
+/**
  * Correct a projected run's status for what the process knows.
  *
  * Two corrections live here, because both are facts about this process rather
  * than about the log: a recorded `running` run with no live scheduler was
  * interrupted, and a live run whose only unfinished work is a gate is waiting on
  * a person rather than working.
- * @param run - the projected run.
+ * @param run - the projected run, already stripped of its expansion snapshot.
  * @param live - whether a scheduler for it exists in this process.
  * @returns the run view, status corrected.
  */
+function withLiveness(run: Omit<ProjectedRun, 'expansion'>, live: boolean): RunView {
+  if (run.status !== 'running') return run
+  // A gate outranks the liveness check. A parked run has no scheduler in this
+  // process by design — and one a restart dropped is rebuilt from the log the
+  // moment someone decides — so reporting it as `interrupted` would describe work
+  // that stopped as work that broke, and would hide the decision it is asking for.
+  // `pending` does not count as working here: a task blocked by a gate is exactly
+  // what "waiting" means.
+  const waiting = run.tasks.some(task => task.status === 'awaiting_human')
+  const working = run.tasks.some(task => task.status === 'in_progress')
+  if (waiting && !working) return { ...run, status: 'awaiting_human' }
+  return live ? run : { ...run, status: 'interrupted' }
+}
+
 /**
  * Mark which gates already have a card in front of the person.
  *
@@ -1635,19 +1821,6 @@ function withPresentedGates(run: RunView, dag: { presentedGates(): ReadonlySet<s
   }
 }
 
-function withLiveness(run: ProjectedRun, live: boolean): RunView {
-  if (run.status !== 'running') return run
-  // A gate outranks the liveness check. A parked run has no scheduler in this
-  // process by design — and one a restart dropped is rebuilt from the log the
-  // moment someone decides — so reporting it as `interrupted` would describe work
-  // that stopped as work that broke, and would hide the decision it is asking for.
-  // `pending` does not count as working here: a task blocked by a gate is exactly
-  // what "waiting" means.
-  const waiting = run.tasks.some(task => task.status === 'awaiting_human')
-  const working = run.tasks.some(task => task.status === 'in_progress')
-  if (waiting && !working) return { ...run, status: 'awaiting_human' }
-  return live ? run : { ...run, status: 'interrupted' }
-}
 
 /** Reject when the signal aborts, carrying its reason. */
 function rejectionOnAbort(signal: AbortSignal): Promise<never> {

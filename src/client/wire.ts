@@ -29,6 +29,21 @@ export interface FailureView {
   causedBy?: string[]
 }
 
+/** A template reference, as the browser reads it. */
+export interface SubPipelineView {
+  templateId: string
+  /** Pinned version; absent means "whatever the template served when the run started". */
+  version?: number
+}
+
+/** One spliced template version in a run. */
+export interface RunInstanceView {
+  path: string
+  templateId: string
+  templateName: string
+  templateVersion: number
+}
+
 /** One task of a projected run. */
 export interface TaskView {
   id: string
@@ -60,6 +75,8 @@ export interface TaskView {
   human?: boolean
   /** Who is accountable for this task, as the template declared it. */
   owner?: string
+  /** Instance path the task was spliced under; absent for the root template's own tasks. */
+  instance?: string
 }
 
 /** One gate holding a run, as the wire view reports it. */
@@ -86,6 +103,8 @@ export interface RunView {
   tasks: TaskView[]
   /** Every gate holding the run, in task order; absent when none is open. */
   gates?: GateView[]
+  /** Template versions spliced into this run, one per instance path. */
+  instances?: RunInstanceView[]
 }
 
 /** The projection's wire view. */
@@ -96,8 +115,10 @@ export interface PipelineView {
 /** One task of a template version: the authored graph, without run state. */
 export interface TaskDefinitionView {
   id: string
-  /** The work the child agent must perform. */
-  do: string
+  /** The work the child agent must perform; absent on a reference task. */
+  do?: string
+  /** Present when the task splices another template version in at run start. */
+  subPipeline?: SubPipelineView
   dependsOn: string[]
   /** Subagent provider override; absent uses the template default, then the plugin default. */
   agent?: string
@@ -198,6 +219,8 @@ export interface IndexedTaskView {
   human?: boolean
   /** Who is accountable for this task, as the template declared it. */
   owner?: string
+  /** Instance path the task was spliced under; absent for the root template's own tasks. */
+  instance?: string
 }
 
 /** One run of the host-wide catalog. */
@@ -219,6 +242,8 @@ export interface IndexedRunView {
   containerSessionId?: string
   /** The terminal run this one continues; absent unless it was started by resume. */
   resumedFrom?: string
+  /** Template versions spliced into this run; absent for a hand-written graph. */
+  instances?: RunInstanceView[]
   tasks: IndexedTaskView[]
 }
 
@@ -376,6 +401,40 @@ export function readPipelineView(value: unknown): PipelineView | undefined {
   return { runs }
 }
 
+/**
+ * Narrow one spliced template version.
+ * @param value - the raw `instances` entry.
+ * @returns the instance, or `undefined` when it lacks a path or template.
+ */
+function readInstance(value: unknown): RunInstanceView | undefined {
+  if (!isRecord(value)) return undefined
+  const path = text(value.path)
+  const templateId = text(value.templateId)
+  const templateVersion = count(value.templateVersion)
+  if (path === undefined || templateId === undefined || templateVersion === undefined) return undefined
+  return {
+    path,
+    templateId,
+    templateName: text(value.templateName) ?? templateId,
+    templateVersion,
+  }
+}
+
+/**
+ * Narrow a run's spliced versions.
+ * @param value - the raw `instances` array.
+ * @returns the usable entries; empty when the run is a hand-written graph.
+ */
+function readInstances(value: unknown): RunInstanceView[] {
+  if (!Array.isArray(value)) return []
+  const instances: RunInstanceView[] = []
+  for (const entry of value) {
+    const instance = readInstance(entry)
+    if (instance !== undefined) instances.push(instance)
+  }
+  return instances
+}
+
 function readRun(value: unknown): RunView | undefined {
   if (!isRecord(value)) return undefined
   const runId = text(value.runId)
@@ -395,6 +454,7 @@ function readRun(value: unknown): RunView | undefined {
     }
   }
   const gates = readGates(value.gates)
+  const instances = readInstances(value.instances)
   return {
     runId,
     templateId,
@@ -405,6 +465,7 @@ function readRun(value: unknown): RunView | undefined {
     ...resumedFrom === undefined ? {} : { resumedFrom },
     tasks,
     ...gates.length === 0 ? {} : { gates },
+    ...instances.length === 0 ? {} : { instances },
   }
 }
 
@@ -478,6 +539,7 @@ function readTask(value: unknown): TaskView | undefined {
   const failure = readFailure(value.failure)
   const round = count(value.round)
   const owner = ownerText(value.owner)
+  const instance = text(value.instance)
   return {
     id,
     status: status as TaskStatus,
@@ -495,6 +557,7 @@ function readTask(value: unknown): TaskView | undefined {
     ...round === undefined ? {} : { round },
     ...value.human === true ? { human: true } : {},
     ...owner === undefined ? {} : { owner },
+    ...instance === undefined ? {} : { instance },
   }
 }
 
@@ -522,6 +585,7 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
   const failure = readFailure(value.failure)
   const round = count(value.round)
   const owner = ownerText(value.owner)
+  const instance = text(value.instance)
   return {
     id,
     status: status as TaskStatus,
@@ -542,6 +606,7 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
     ...round === undefined ? {} : { round },
     ...value.human === true ? { human: true } : {},
     ...owner === undefined ? {} : { owner },
+    ...instance === undefined ? {} : { instance },
   }
 }
 
@@ -573,6 +638,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
   const retry = readRetryMap(value.retry)
   const containerSessionId = text(value.containerSessionId)
   const resumedFrom = text(value.resumedFrom)
+  const instances = readInstances(value.instances)
   return {
     runId,
     sessionId,
@@ -587,6 +653,7 @@ export function readIndexedRun(value: unknown): IndexedRunView | undefined {
     ...retry === undefined ? {} : { retry },
     ...containerSessionId === undefined ? {} : { containerSessionId },
     ...resumedFrom === undefined ? {} : { resumedFrom },
+    ...instances.length === 0 ? {} : { instances },
     tasks,
   }
 }
@@ -650,6 +717,58 @@ export function readRunCatalog(value: unknown): IndexedRunView[] | undefined {
 }
 
 /**
+ * Narrow a template reference.
+ * @param value - the raw `subPipeline` object.
+ * @returns the reference, or `undefined` when it names no template.
+ */
+function readSubPipeline(value: unknown): SubPipelineView | undefined {
+  if (!isRecord(value)) return undefined
+  const templateId = text(value.templateId)
+  if (templateId === undefined) return undefined
+  const version = count(value.version)
+  return { templateId, ...version === undefined ? {} : { version } }
+}
+
+/**
+ * Narrow one authored task: an instruction, a template reference, or both (which
+ * the Host would have refused, so the parser keeps the instruction).
+ * @param value - one task of a template version or a staged draft.
+ * @returns the task, or `undefined` when it has no id or no work at all.
+ */
+export function readTaskDefinition(value: unknown): TaskDefinitionView | undefined {
+  if (!isRecord(value)) return undefined
+  const id = text(value.id)
+  if (id === undefined) return undefined
+  const instruction = text(value.do)
+  const subPipeline = readSubPipeline(value.subPipeline)
+  if (instruction === undefined && subPipeline === undefined) return undefined
+  const agent = text(value.agent)
+  const model = text(value.model)
+  const reasoningEffort = text(value.reasoningEffort)
+  const maxTokens = count(value.maxTokens)
+  const agentPreset = text(value.agentPreset)
+  const output = text(value.output)
+  const retry = readRetryPolicy(value.retry)
+  const taskOwner = ownerText(value.owner)
+  return {
+    id,
+    ...instruction === undefined ? {} : { do: instruction },
+    ...subPipeline === undefined ? {} : { subPipeline },
+    dependsOn: strings(value.depends_on),
+    ...agent === undefined ? {} : { agent },
+    ...model === undefined ? {} : { model },
+    ...reasoningEffort === undefined ? {} : { reasoningEffort },
+    ...maxTokens === undefined ? {} : { maxTokens },
+    ...agentPreset === undefined ? {} : { agentPreset },
+    ...output === undefined ? {} : { output },
+    ...retry === undefined ? {} : { retry },
+    ...value.human === true ? { human: true } : {},
+    // Empty is absent: an owner left blank is not a person named "".
+    ...taskOwner === undefined ? {} : { owner: taskOwner },
+  }
+}
+
+/**
  * Narrow one template version.
  * @param value - one entry of a template's `versions`.
  * @returns the version, or `undefined` when it has no usable task list.
@@ -660,33 +779,8 @@ function readTemplateVersion(value: unknown): TemplateVersionView | undefined {
   if (version === undefined || !Array.isArray(value.tasks)) return undefined
   const tasks: TaskDefinitionView[] = []
   for (const entry of value.tasks) {
-    if (!isRecord(entry)) continue
-    const id = text(entry.id)
-    const task = text(entry.do)
-    if (id === undefined || task === undefined) continue
-    const agent = text(entry.agent)
-    const model = text(entry.model)
-    const reasoningEffort = text(entry.reasoningEffort)
-    const maxTokens = count(entry.maxTokens)
-    const agentPreset = text(entry.agentPreset)
-    const output = text(entry.output)
-    const retry = readRetryPolicy(entry.retry)
-    const taskOwner = ownerText(entry.owner)
-    tasks.push({
-      id,
-      do: task,
-      dependsOn: strings(entry.depends_on),
-      ...agent === undefined ? {} : { agent },
-      ...model === undefined ? {} : { model },
-      ...reasoningEffort === undefined ? {} : { reasoningEffort },
-      ...maxTokens === undefined ? {} : { maxTokens },
-      ...agentPreset === undefined ? {} : { agentPreset },
-      ...output === undefined ? {} : { output },
-      ...retry === undefined ? {} : { retry },
-      ...entry.human === true ? { human: true } : {},
-      // Empty is absent: an owner left blank is not a person named "".
-      ...taskOwner === undefined ? {} : { owner: taskOwner },
-    })
+    const task = readTaskDefinition(entry)
+    if (task !== undefined) tasks.push(task)
   }
   if (tasks.length === 0) return undefined
   const createdAt = count(value.createdAt)

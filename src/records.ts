@@ -37,6 +37,38 @@ export const taskRetrySchema = z.object({
   maxBackoffMs: z.number().int().nonnegative(),
 }).strict()
 
+/**
+ * The structural snapshot of one run's expansion: which template versions were
+ * spliced in, and the flat graph that resulted.
+ *
+ * Only structure is stored. Each task's instruction and runtime settings live in
+ * the pinned template version named by `origin`, so a resumed or re-entered run
+ * rebuilds the exact graph it executed without trusting today's catalog.
+ */
+export const expansionSnapshotSchema = z.object({
+  version: z.literal(1),
+  /** Spliced template versions, one per instance path; the root template is not listed. */
+  instances: z.array(z.object({
+    path: z.string().min(1),
+    templateId: z.string().min(1),
+    templateName: z.string().min(1),
+    templateVersion: z.number().int().positive(),
+  }).strict()),
+  tasks: z.array(z.object({
+    id: z.string().min(1),
+    /** Instance path; empty for the root template's own tasks. */
+    instance: z.string(),
+    origin: z.object({
+      templateId: z.string().min(1),
+      templateVersion: z.number().int().positive(),
+      taskId: z.string().min(1),
+    }).strict(),
+    dependsOn: z.array(z.string().min(1)),
+    upstreamNames: z.record(z.string(), z.string().min(1)).optional(),
+    entryFrom: z.array(z.string().min(1)).optional(),
+  }).strict()),
+}).strict()
+
 /** Run creation: binds a run to the template version it executes. */
 export const runRecordSchema = z.object({
   version: z.literal(1),
@@ -56,6 +88,11 @@ export const runRecordSchema = z.object({
   retry: z.record(z.string(), taskRetrySchema).optional(),
   /** The terminal run this one continues; written only by a resume. */
   resumedFrom: z.string().min(1).optional(),
+  /**
+   * The flat graph this run executes, present only when the template referenced
+   * another one. Absent runs execute their template version's tasks directly.
+   */
+  expansion: expansionSnapshotSchema.optional(),
 })
 
 /** The classified envelope behind one failed attempt, as the log records it. */
@@ -103,6 +140,11 @@ export const taskRecordSchema = z.object({
   human: z.boolean().optional(),
   /** Who is accountable for the task; written with the initial `pending` row. */
   owner: z.string().min(1).max(30).optional(),
+  /**
+   * Instance path the task was spliced under; written with the initial `pending`
+   * row and absent for the root template's own tasks.
+   */
+  instance: z.string().max(400).optional(),
 })
 
 /**
@@ -152,6 +194,8 @@ export type TaskRecord = z.infer<typeof taskRecordSchema>
 export type RunStatusRecord = z.infer<typeof runStatusRecordSchema>
 /** Validated gate-decision record. */
 export type GateRecord = z.infer<typeof gateRecordSchema>
+/** Validated expansion snapshot. */
+export type ExpansionSnapshot = z.infer<typeof expansionSnapshotSchema>
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
@@ -165,6 +209,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       config?: Record<string, TaskConfigRecord>
       retry?: Record<string, TaskRetryRecord>
       resumedFrom?: string
+      expansion?: ExpansionSnapshot
     }
     /** One task state transition within a run. */
     'plugin:dsh-pipeline/task': {
@@ -186,6 +231,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       restored?: boolean | undefined
       round?: number | undefined
       human?: boolean | undefined
+      instance?: string
     }
     /** One human-gate decision within a run. */
     'plugin:dsh-pipeline/gate': {

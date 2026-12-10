@@ -24,8 +24,10 @@ export interface TaskViewProps {
   locale: string | undefined
   run: IndexedRunView
   task: IndexedTaskView
-  /** The template version this run executed, when the template still exists. */
+  /** The root template version this run executed, when the template still exists. */
   version: TemplateVersionView | undefined
+  /** Versions spliced into this run, keyed by instance path, when they still exist. */
+  originVersions?: Readonly<Record<string, TemplateVersionView | undefined>> | undefined
   onBack: () => void
   /** Move to another task of the same run. */
   onSelectTask: (taskId: string) => void
@@ -44,13 +46,22 @@ export function TaskView({
   run,
   task,
   version,
+  originVersions,
   onBack,
   onSelectTask,
   openSession,
   openTemplate,
 }: TaskViewProps) {
   const config = run.config?.[task.id]
-  const instruction = version?.tasks.find(item => item.id === task.id)
+  // A spliced task's instruction lives on the version it came from, under its
+  // local id; a root task's lives on the run's own template version.
+  const origin = task.instance === undefined
+    ? undefined
+    : run.instances?.find(instance => instance.path === task.instance)
+  const originVersion = task.instance === undefined ? version : originVersions?.[task.instance]
+  const instruction = originVersion?.tasks.find(item => task.instance === undefined
+    ? item.id === task.id
+    : `${task.instance}.${item.id}` === task.id)
   const siblings = run.tasks
   const index = siblings.findIndex(item => item.id === task.id)
   const previous = index > 0 ? siblings[index - 1] : undefined
@@ -89,6 +100,23 @@ export function TaskView({
       </header>
 
       <dl className="dsh-pipeline-facts">
+        {origin === undefined
+          ? null
+          : (
+            <div>
+              <dt>{t('task.subPipeline')}</dt>
+              <dd>
+                <button
+                  type="button"
+                  className="dsh-pipeline-link dsh-pipeline-linkInline dsh-pipeline-mono"
+                  title={fill(t('task.instancePath'), { path: origin.path })}
+                  onClick={() => { openTemplate(origin.templateId) }}
+                >
+                  {origin.path} → {origin.templateName} {fill(t('templates.version'), { version: origin.templateVersion })}
+                </button>
+              </dd>
+            </div>
+          )}
         <div>
           <dt>{t('runs.colStatus')}</dt>
           <dd><span className="dsh-pipeline-status" data-status={task.status}>{t(`task.status.${task.status}`)}</span></dd>
@@ -174,9 +202,12 @@ export function TaskView({
             <button
               type="button"
               className="dsh-pipeline-refresh"
-              onClick={() => { openTemplate(run.templateId) }}
+              onClick={() => { openTemplate(origin?.templateId ?? run.templateId) }}
             >
-              {fill(t('task.fromTemplate'), { template: run.templateName, version: run.templateVersion })}
+              {fill(t('task.fromTemplate'), {
+                template: origin?.templateName ?? run.templateName,
+                version: origin?.templateVersion ?? run.templateVersion,
+              })}
             </button>
           )}
         </header>
@@ -184,7 +215,7 @@ export function TaskView({
           ? <p className="dsh-pipeline-pageNote">{t('task.noInstruction')}</p>
           : (
             <>
-              <pre className="dsh-pipeline-pre">{instruction.do}</pre>
+              <pre className="dsh-pipeline-pre">{instruction.do ?? ''}</pre>
               {instruction.output === undefined
                 ? null
                 : <p className="dsh-pipeline-dagAsideMeta">{t('task.expectedOutput')}: {instruction.output}</p>}

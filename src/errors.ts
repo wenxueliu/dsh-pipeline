@@ -20,6 +20,7 @@ export type PipelineErrorCode =
   | 'PIPELINE_GATE_NOT_OPEN'
   | 'PIPELINE_GATE_TARGET_INVALID'
   | 'PIPELINE_GATE_UNSETTLED'
+  | 'PIPELINE_SUBPIPELINE_INVALID'
 
 /** Typed error for pipeline failures. */
 export class PipelineError extends HarnessError {

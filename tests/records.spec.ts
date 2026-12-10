@@ -47,8 +47,8 @@ describe('pipeline projection fold', () => {
 })
 
 describe('pipeline projection definition', () => {
-  it('bumps the cached state version for attempts, failure, resume, gates, and the owner', () => {
-    expect(createProjection().stateVersion).toBe(7)
+  it('bumps the cached state version for attempts, failure, resume, gates, the owner, and expansion', () => {
+    expect(createProjection().stateVersion).toBe(8)
   })
 })
 

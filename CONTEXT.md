@@ -9,8 +9,15 @@ A durable, host-wide definition of a task graph: an identity, a name and descrip
 _Avoid_: workflow, job, flow, pipeline (when the stored object is meant)
 
 **Version**:
-One immutable snapshot of a template's tasks and defaults; every run pins exactly one.
+One immutable snapshot of a template's tasks and defaults; every run pins exactly
+one as its root, plus one for each template it references.
 _Avoid_: revision, iteration
+
+**Template reference**:
+A task that carries no instruction of its own: at run start it contributes
+another template version's tasks to the same graph. It buys reuse and version
+history, not an execution unit.
+_Avoid_: sub-flow, include, child pipeline, sub-pipeline (in the domain; the UI may say it)
 
 **Defaults**:
 The runtime settings a version shares with every task that does not override them.
@@ -27,8 +34,31 @@ One execution of a template version with a given set of parameters; it belongs t
 _Avoid_: instance, execution, job
 
 **Task**:
-One unit of work in a version: an instruction, its dependencies, an expected output, and optional runtime settings.
+One unit of work in a version: an instruction, its dependencies, an expected
+output, and optional runtime settings — or a template reference, which has no
+instruction and expands into tasks at run start.
 _Avoid_: step, node (a node is only how a task is drawn), job
+
+**Expansion**:
+Replacing every template reference in a run's root version with the referenced
+version's tasks, under qualified ids — the flat graph the run actually executes.
+_Avoid_: inlining, flattening, compilation
+
+**Instance**:
+One reference's contribution to an expansion; its path (the reference ids leading
+to it) qualifies those tasks' ids and names the splice in the graph.
+_Avoid_: sub-run, child, copy
+
+**Qualified id**:
+The run's id for a spliced task: `<instance path>.<authored id>`, e.g.
+`check.extract`. The prompt still publishes upstream outputs under the authored ids.
+_Avoid_: namespaced id, mangled id
+
+**Entry input**:
+The data a spliced instance's first tasks receive from the reference's
+dependencies, published as `input.entry`: one dependency's text, or an object
+keyed by their authored names.
+_Avoid_: argument, parameter (the run's `params` are shared by the whole graph)
 
 **Dependency**:
 A task that must reach done before another may start.

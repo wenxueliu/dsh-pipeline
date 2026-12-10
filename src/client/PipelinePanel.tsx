@@ -11,6 +11,7 @@ import { IconCompareSplitOutlineRegular } from '@deepseek-ai/dsh-client-ui-primi
 import type { PipelinePanelProps, Translate } from './contract.ts'
 import { DagGraph } from './DagGraph.tsx'
 import type { DagGraphTask } from './DagGraph.tsx'
+import { instanceGroups } from './groups.ts'
 import { fill } from './locales.ts'
 import type { RunView, TaskStatus, TaskView } from './wire.ts'
 import { displayRunStatus, readPipelineView } from './wire.ts'
@@ -98,6 +99,7 @@ export function PipelinePanel({ useProjection, t, sessionId, openAside }: Pipeli
                     <DagGraph
                       tasks={panelGraph(run, t)}
                       t={t}
+                      groups={instanceGroups(run.instances, run.tasks, t)}
                       exportName={run.runId}
                       selected={selected[run.runId]}
                       onSelect={id => { setSelected(previous => ({ ...previous, [run.runId]: id })) }}
@@ -186,6 +188,9 @@ function TaskRow({ task, t, now, onOpenAside }: {
       {(task.attempts ?? 1) > 1
         ? <span className="dsh-pipeline-tag">{fill(t('task.attemptCountInferred'), { n: task.attempts ?? 1 })}</span>
         : null}
+      {task.instance === undefined
+        ? null
+        : <span className="dsh-pipeline-tag" title={fill(t('task.instancePath'), { path: task.instance })}>{task.instance}</span>}
       {task.human === true
         ? <span className="dsh-pipeline-tag" title={t('task.gateOpen')}>{t('task.gate')}</span>
         : null}

@@ -88,6 +88,8 @@ export const indexedTaskSchema = z.object({
   human: z.boolean().optional(),
   /** Who the template made accountable for this task; absent in rows written before v9. */
   owner: z.string().max(30).optional(),
+  /** Instance path the task was spliced under; absent in rows written before v10. */
+  instance: z.string().max(400).optional(),
 }).strict()
 
 /** One run as the catalog carries it. */
@@ -117,6 +119,13 @@ export const runIndexSchema = z.object({
   containerSessionId: z.string().min(1).optional(),
   /** The terminal run this one continues; absent unless it was started by resume. */
   resumedFrom: z.string().min(1).optional(),
+  /** Template versions spliced into this run; absent for a hand-written graph. */
+  instances: z.array(z.object({
+    path: z.string().min(1),
+    templateId: z.string().min(1),
+    templateName: z.string().min(1),
+    templateVersion: z.number().int().positive(),
+  }).strict()).optional(),
   tasks: z.array(indexedTaskSchema),
 }).strict()
 
@@ -128,12 +137,12 @@ export type IndexedTask = z.infer<typeof indexedTaskSchema>
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 9,
+  version: 10,
   // v1 rows lack the graph fields, v2 the resolved config, v3 per-task timing,
   // v4 the container session, v5 the attempt and failure records, v6 the
-  // resolved retry policy, v7 the human gate fields, and v8 the task owner; the
-  // schema declares all of them optional.
-  compatibleVersions: [1, 2, 3, 4, 5, 6, 7, 8],
+  // resolved retry policy, v7 the human gate fields, v8 the task owner, and v9
+  // the expanded-graph fields; the schema declares all of them optional.
+  compatibleVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
@@ -163,6 +172,8 @@ export interface IndexTaskChange {
   readonly human?: boolean | undefined
   /** Who is accountable for the task, published with its first transition. */
   readonly owner?: string | undefined
+  /** Instance path the task was spliced under, published with its first transition. */
+  readonly instance?: string | undefined
   /** When the transition happened, used to derive a task's start and end. */
   readonly at: number
 }
@@ -226,6 +237,7 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
         ...change.round === undefined ? {} : { round: change.round },
         ...change.human === undefined ? {} : { human: change.human },
         ...change.owner === undefined ? {} : { owner: change.owner },
+        ...change.instance === undefined ? {} : { instance: change.instance },
       }
       // `exactOptionalPropertyTypes` forbids writing `endedAt: undefined`, so a
       // cleared end is removed rather than blanked.

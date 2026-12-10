@@ -299,3 +299,37 @@ describe('the owner on the wire', () => {
     expect(view?.runs[0]?.tasks[1]?.owner).toBeUndefined()
   })
 })
+
+describe('expansion payloads', () => {
+  it('reads the spliced versions a run recorded', () => {
+    const view = readRunDetail({
+      run: {
+        ...run,
+        instances: [{ path: 'check', templateId: 'fact-check', templateName: 'fact-check', templateVersion: 3 }],
+        tasks: [
+          { id: 'draft', status: 'done', depends_on: [] },
+          { id: 'check.extract', status: 'done', depends_on: ['draft'], instance: 'check' },
+        ],
+      },
+    })
+    expect(view?.run.instances).toEqual([{
+      path: 'check',
+      templateId: 'fact-check',
+      templateName: 'fact-check',
+      templateVersion: 3,
+    }])
+    expect(view?.run.tasks[1]?.instance).toBe('check')
+  })
+
+  it('reads a template task that references another template instead of carrying a do', () => {
+    const view = readTemplate({
+      ...template,
+      versions: [{
+        version: 1,
+        tasks: [{ id: 'check', subPipeline: { templateId: 'fact-check', version: 2 }, depends_on: [] }],
+      }],
+    })
+    expect(view?.versions[0]?.tasks[0]).toMatchObject({ id: 'check', subPipeline: { templateId: 'fact-check', version: 2 } })
+    expect(view?.versions[0]?.tasks[0]?.do).toBeUndefined()
+  })
+})

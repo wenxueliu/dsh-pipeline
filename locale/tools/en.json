@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Pipeline tools",
-    "description": "The two tools an agent drives pipelines with: pipeline_template validates a task graph in two steps (preview, then create behind a blocking confirmation), manages renaming, archiving, and unarchiving, and carries an opt-in retry policy per task or per version plus a `human` gate flag per task; pipeline_run starts, polls, lists, resumes, aborts, and deletes runs, settles a human gate with approve or rework when no card could be shown, and reports each task's attempts, round, and failure kind."
+    "description": "The two tools an agent drives pipelines with: pipeline_template validates a task graph in two steps (preview, then create behind a blocking confirmation), manages renaming, archiving, and unarchiving, and carries an opt-in retry policy per task or per version plus a `human` gate flag per task and a `sub_pipeline` reference that splices another template version into the run when it starts; pipeline_run starts, polls, lists, resumes, aborts, and deletes runs, settles a human gate with approve or rework when no card could be shown, and reports each task's attempts, round, and failure kind."
   }
 }

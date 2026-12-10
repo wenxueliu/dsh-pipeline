@@ -22,6 +22,24 @@ The agent calls `pipeline_template` (`preview`) first: that step only validates 
 
 ![One authoring round: preview validates without writing, the review card waits for you, create re-validates and commits, then start and get drive the run](diagrams/authoring.en.svg)
 
+
+## Reuse: a template reference
+
+A task can reference another template instead of carrying an instruction:
+
+```json
+{ "id": "check", "sub_pipeline": { "template_id": "fact-check", "version": 2 }, "depends_on": ["draft"] }
+```
+
+When a run starts, that version's tasks are spliced into the same graph under `<reference>.<task>` ids (`check.extract`), the reference node disappears, and the run executes **one flat pipeline**. There is no child run and no second lifecycle.
+
+- The reference's `depends_on` feeds the referenced graph's first tasks; the reference's dependents wait for its last tasks — a fan-in when there are several.
+- Those first tasks receive the actual upstream data as `input.entry`: the text of a single dependency, or an object keyed by their authored names when there are several. Inside the spliced graph, every task still sees its own template's upstream ids, so the referenced instruction reads exactly as it does when run alone. The whole graph shares the run's `params`.
+- Retry, gates, timeouts, concurrency, resume, and abort are all per node, exactly as if the tasks had been written in the parent. A reference cannot set `retry`, `human`, `owner`, `output`, or the runtime fields — declare them on the referenced template's tasks.
+- Write `version` to pin it; omit it and the run pins whatever the template serves when it starts. The run records the resolved versions and its entire expansion, so a later version of the referenced template never rewrites what a finished or resumed run did.
+- Two uses of the same template are two instances with distinct ids and separate frames. They share the run's parameters; give them different upstream tasks, or run them separately, when they need different inputs.
+- Limits: `maxNestedDepth` (3) and `maxExpandedTasks` (128). Cycles, archived targets, and missing versions are refused before the run starts. Conditional routing is out of scope — the expanded graph is static.
+
 ## A template is one scenario's SOP
 
 One misreading is common enough to head off here: **a template is one scenario's SOP** — "write the weekly tech digest", "review this batch of contracts". It is the standing sequence for that scenario, reused over and over. A change request is one of exactly three kinds, so tell them apart before acting:
@@ -38,7 +56,7 @@ So "don't create a new template" is about the first two cases — it does not me
 
 A template is durable host data: once a version is written, every Session on this machine can run it. So the create is split into two steps, and both live in the tool rather than in prompt discipline:
 
-- **`preview` writes nothing.** It reports structure failures (zod, with paths such as `template.tasks[2].id`), graph failures (duplicate ids, self dependencies, unknown dependencies, cycles), and whether **this host can actually run the graph** (does the provider exist, can it take `model` / `agentPreset`) — all in one answer, as `violations`, `warnings`, and a rendered `markdown` summary. The model can revise and preview as many times as the conversation needs; the catalog stays clean.
+- **`preview` writes nothing.** It reports structure failures (zod, with paths such as `template.tasks[2].id`), graph failures (duplicate ids, self dependencies, unknown dependencies, cycles), reference failures (unknown or archived targets, missing versions, reference cycles, nesting depth, expanded size), and whether **this host can actually run the graph** (does the provider exist, can it take `model` / `agentPreset`) — all in one answer, as `violations`, `warnings`, and a rendered `markdown` summary. The model can revise and preview as many times as the conversation needs; the catalog stays clean.
 - **`create` re-validates, then blocks on a confirmation.** It does not trust the model's claim of an earlier clean preview: it re-runs the whole check against the exact arguments it is about to commit, then asks through `ctx.userQuestions` with a `plan-review` intent whose only options are **Create** and **Keep editing**. Approval means exactly that one label — free text, a multi-select, or the revise option all count as "not yet". Choosing to keep editing comes back to the model as an **error** carrying the user's own feedback, so the only way forward is to revise.
 - **Absence of a channel is a refusal.** No `userQuestions` service, a caller that is not a live root Agent, or a dismissed panel all refuse the create instead of allowing it.
 - **Archiving runs the same confirmation with different wording.** Archive retires rather than deletes: a recorded run names its template id, so a removed row would leave that reference dangling. Archiving keeps every version and run, hides the template by default, and refuses both new runs (`PIPELINE_TEMPLATE_ARCHIVED`) and new versions until it is restored. Its review uses its **own id and options** (`Archive` / `Cancel`), so an archive's "yes" can never be read as a create's. In the other direction, **unarchiving asks nobody** — restoring access is not the risky direction, and a confirmation there would be pure noise.
@@ -50,7 +68,7 @@ The review card also carries a **View graph** button: it opens the *Proposed pip
 
 A pipeline's configuration is **data**: a versioned task graph plus a `defaults` block, stored in the host's template domain and authored by asking the agent. There is no directory of pipeline files to edit — the versioned catalog *is* the configuration, and the template page's **Config** tab is the reader for it. That tab shows the version as copyable JSON (the shape `pipeline_template` accepts) and an effective per-node table.
 
-Because every task runs in its own Session, every task can run on its own model. The four layers resolve in this order, later winning:
+Because every expanded task runs in its own Session, every task can run on its own model. The four layers resolve in this order, later winning:
 
 | Layer | Set where | Scope |
 |---|---|---|
@@ -61,7 +79,7 @@ Because every task runs in its own Session, every task can run on its own model.
 
 ![Where a node's configuration comes from: plugin → template → task → run, each layer overriding the last, and the resolved values that keep their source tag](diagrams/cascade.en.svg)
 
-So the usual place to configure a pipeline is its template's `defaults`. Override on a task only where a node genuinely differs; override on a run only to move a whole run onto another provider without editing the template. The Config tab tags each resolved value with the layer that supplied it, so the cascade is visible rather than assumed.
+A spliced task resolves against **its own template version's** `defaults`; the parent template's defaults do not leak into it, while the run-level provider override still applies to the whole graph. So the usual place to configure a pipeline is its template's `defaults`. Override on a task only where a node genuinely differs; override on a run only to move a whole run onto another provider without editing the template. The Config tab tags each resolved value with the layer that supplied it, so the cascade is visible rather than assumed.
 
 Task composition — tools, skills, prompt sections — is a DSH Agent preset, which is a Cordis plugin row in the profile, not a file. A task selects one with `agentPreset`, and the provider must support it.
 
@@ -69,7 +87,7 @@ Task composition — tools, skills, prompt sections — is a DSH Agent preset, w
 
 A task is the unit that settles; an **attempt** is the unit that can fail. A retry starts a new child Session for the same task — deliberately not a continuation, because the second attempt would otherwise inherit whatever went wrong in the first, and because [ADR 0001](../docs/adr/0001-one-session-per-task.md)'s rule (a task sees its instruction, the run parameters, and its upstream outputs, nothing else) is what makes a task reproducible.
 
-Retry is **opt-in**: `retry` on a task, or on the version's `defaults`, takes `max_attempts`, `backoff_ms`, and `max_backoff_ms`. Omitted means one attempt, which is why every template written before this feature behaves exactly as before. The plugin config caps it (`maxTaskAttempts`, `maxRetryBackoffMs`), so a durable template cannot outspend the operator who owns the host. Dependents are skipped once the attempts are exhausted, not after the first failure.
+Retry is **opt-in**: `retry` on a task, or on the version's `defaults`, takes `max_attempts`, `backoff_ms`, and `max_backoff_ms`. Spliced tasks carry the policies of the version they came from; a reference itself has no retry, because it has no node to retry. Omitted means one attempt, which is why every template written before this feature behaves exactly as before. The plugin config caps it (`maxTaskAttempts`, `maxRetryBackoffMs`), so a durable template cannot outspend the operator who owns the host. Dependents are skipped once the attempts are exhausted, not after the first failure.
 
 Each failed attempt records a **failure envelope** — `kind`, `severity`, `retryable`, `message`, `attempt`, `observedAt`, `causedBy` — and only four kinds are declared, because only four are observable here ([ADR 0006](adr/0006-classify-only-observable-failures.md)):
 
@@ -82,9 +100,9 @@ Each failed attempt records a **failure envelope** — `kind`, `severity`, `retr
 
 The status word alone cannot say "tried three times and then gave up" or "skipped because its dependency failed", so the run detail shows the attempt count and the kind — as a label, never as colour alone, and the task detail lists the message and what caused it.
 
-Resume is task-granular. A terminal run is never reopened: `pipeline_run` `resume` starts a **new run** pinned to the same version and parameters, adopts every `done` task's recorded output verbatim, and dispatches only the rest. Adopted tasks are written `done` with `restored: true`, so carried work reads differently from fresh work, and the new run names its predecessor in `resumedFrom`. A resumed run still draws the template's whole graph from its first moment.
+Resume is task-granular over the expanded graph. A terminal run is never reopened: `pipeline_run` `resume` starts a **new run** pinned to the same version and parameters, adopts every `done` task's recorded output verbatim, and dispatches only the rest. Adopted tasks are written `done` with `restored: true`, so carried work reads differently from fresh work, and the new run names its predecessor in `resumedFrom`. A resumed run still draws the template's whole graph from its first moment.
 
-The adoption is only sound when the inputs are identical, so a resume refuses a changed `params` or version rather than pairing stale outputs with new inputs; it also refuses a run that already succeeded (that is `start`), a run still live in this process, and a task whose output was never recorded. The outputs come from the owning Session's projection — the untruncated record — because the catalog's 8 000-character clamp is for display only.
+A resume rebuilds the graph from the run's recorded expansion, not from today's catalog: a finished `check.extract` is adopted and a failed `check.verify` is re-dispatched, while the referenced template's current version cannot change the shape of what already ran. The adoption is only sound when the inputs are identical, so a resume refuses a changed `params` or version rather than pairing stale outputs with new inputs; it also refuses a run that already succeeded (that is `start`), a run still live in this process, and a task whose output was never recorded. The outputs come from the owning Session's projection — the untruncated record — because the catalog's 8 000-character clamp is for display only.
 
 Nothing resumes automatically. A restart still closes a `running` row as `aborted` with its unfinished tasks `skipped`; whether to spend the money again is a decision for a person or the agent, not a side effect of starting the host.
 

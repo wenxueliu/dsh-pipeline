@@ -1144,3 +1144,99 @@ describe('the owner column in the template task table', () => {
     expect(text).toContain(en['task.ownerUnset'])
   })
 })
+
+describe('spliced graphs', () => {
+  const check: TemplateSummaryView = {
+    id: 'fact-check',
+    name: 'fact-check',
+    currentVersion: 1,
+    versions: [{
+      version: 1,
+      tasks: [
+        { id: 'extract', do: 'Extract claims', dependsOn: [] },
+        { id: 'verify', do: 'Verify claims', dependsOn: ['extract'] },
+      ],
+    }],
+  }
+  const referenced: TemplateSummaryView = {
+    id: 'tpl-2',
+    name: 'article',
+    currentVersion: 1,
+    versions: [{
+      version: 1,
+      tasks: [
+        { id: 'draft', do: 'Write the draft', dependsOn: [] },
+        { id: 'check', subPipeline: { templateId: 'fact-check', version: 1 }, dependsOn: ['draft'] },
+        { id: 'publish', do: 'Publish', dependsOn: ['check'] },
+      ],
+    }],
+  }
+  const splicedRun: IndexedRunView = {
+    runId: 'run-2',
+    sessionId: 'session-1',
+    templateId: 'tpl-2',
+    templateName: 'article',
+    templateVersion: 1,
+    status: 'succeeded',
+    startedAt: Date.now() - 3_000,
+    endedAt: Date.now(),
+    instances: [{ path: 'check', templateId: 'fact-check', templateName: 'fact-check', templateVersion: 1 }],
+    tasks: [
+      { id: 'draft', status: 'done', title: 'Write the draft', dependsOn: [], output: 'ok' },
+      { id: 'check.extract', status: 'done', title: 'Extract claims', dependsOn: ['draft'], instance: 'check', output: 'ok' },
+      { id: 'check.verify', status: 'done', title: 'Verify claims', dependsOn: ['check.extract'], instance: 'check', output: 'ok' },
+      { id: 'publish', status: 'done', title: 'Publish', dependsOn: ['check.verify'], output: 'ok' },
+    ],
+  }
+
+  it('shows a reference in the template task table and graph', async () => {
+    catalog.fetchTemplates.mockResolvedValue([referenced])
+    catalog.fetchTemplateDetail.mockResolvedValue({
+      template: referenced,
+      runs: [],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+    })
+    const container = await mount(
+      <TemplatesView t={t} locale="en" openRun={() => undefined} openSession={() => undefined} />,
+    )
+    await act(async () => {
+      (container.querySelector('.dsh-pipeline-cardBody') as HTMLButtonElement).click()
+      await Promise.resolve()
+    })
+    const text = container.textContent ?? ''
+    expect(text).toContain('fact-check')
+    expect(text).toContain(en['task.subPipelineVersion'].replace('{version}', '1'))
+    // The reference is a node of the authored graph, but its subtasks are not.
+    expect(container.querySelectorAll('.dsh-pipeline-dagNode')).toHaveLength(3)
+  })
+
+  it('draws the spliced instance as a frame and opens a spliced task with its own instruction', async () => {
+    catalog.fetchRuns.mockResolvedValue([splicedRun])
+    catalog.fetchRunDetail.mockResolvedValue({ run: splicedRun })
+    catalog.fetchTemplateDetail.mockImplementation((id: string) => Promise.resolve({
+      template: id === 'fact-check' ? check : referenced,
+      runs: [],
+      defaults: { defaultProvider: 'spawn', maxTaskAttempts: 5, maxRetryBackoffMs: 30_000 },
+    }))
+    const container = await mount(
+      <RunsView t={t} locale="en" openSession={() => undefined} openTemplate={() => undefined} initialRunId="run-2" />,
+    )
+    // Let the run fetch and the per-instance template fetches settle.
+    for (let tick = 0; tick < 4; tick += 1) await act(async () => { await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain(en['runs.instances'])
+    expect(container.querySelectorAll('.dsh-pipeline-dagGroup')).toHaveLength(1)
+    expect(text).toContain('check → fact-check')
+
+    const nodes = [...container.querySelectorAll('.dsh-pipeline-dagNode')] as SVGGElement[]
+    const spliced = nodes.find(node => node.textContent?.includes('check.extract'))
+    expect(spliced).toBeDefined()
+    await act(async () => {
+      spliced?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    const detail = container.textContent ?? ''
+    expect(detail).toContain('Extract claims')
+    expect(detail).toContain(en['task.subPipeline'])
+  })
+})

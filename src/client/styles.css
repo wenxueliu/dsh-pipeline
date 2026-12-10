@@ -564,6 +564,46 @@
   .dsh-pipeline-dagSvg { transition: none; }
 }
 
+.dsh-pipeline-dagGroups {
+  pointer-events: none;
+}
+
+/* A spliced template's frame: dashed, muted, and behind both edges and nodes. It
+   marks reuse, not a scheduling boundary — the run is one flat pipeline. */
+.dsh-pipeline-dagGroupBox {
+  fill: var(--dsw-alias-bg-layer-2);
+  fill-opacity: 0.35;
+  stroke: var(--dsw-alias-border-l3);
+  stroke-width: 1;
+  stroke-dasharray: 6 4;
+}
+
+.dsh-pipeline-dagGroup[data-tone='1'] .dsh-pipeline-dagGroupBox { stroke-dasharray: 2 4; }
+.dsh-pipeline-dagGroup[data-tone='2'] .dsh-pipeline-dagGroupBox { stroke-dasharray: 9 3 2 3; }
+
+.dsh-pipeline-dagGroupLabel {
+  fill: var(--dsw-alias-label-tertiary);
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  font-size: 9px;
+}
+
+.dsh-pipeline-instances {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.dsh-pipeline-reference {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.dsh-pipeline-arrow {
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .dsh-pipeline-dagEdge {
   fill: none;
   stroke: var(--dsw-alias-border-l3);

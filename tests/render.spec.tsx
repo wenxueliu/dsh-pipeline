@@ -100,6 +100,21 @@ describe('DagGraph', () => {
     expect(markup).not.toContain('dsh-pipeline-dagNode"')
   })
 
+  it('frames a spliced instance and labels it with the reference path', () => {
+    const markup = renderToStaticMarkup(
+      <DagGraph
+        tasks={[
+          task(),
+          task({ id: 'check.extract', title: 'Extract', dependsOn: ['research'] }),
+        ]}
+        groups={[{ id: 'check', label: 'check → fact-check · v1', taskIds: ['check.extract'] }]}
+        t={t}
+      />,
+    )
+    expect(markup).toContain('dsh-pipeline-dagGroup')
+    expect(markup).toContain('check → fact-check · v1')
+  })
+
   it('offers the fullscreen and export controls', () => {
     const markup = renderToStaticMarkup(<DagGraph tasks={[task()]} t={t} />)
     expect(markup).toContain(en['dag.fullscreen'])
@@ -138,6 +153,18 @@ describe('PipelinePanel', () => {
       tasks: [{ id: 'solo', status: 'done', title: 'Solo', dependsOn: [] }],
     }))
     expect(markup).toContain('Solo')
+  })
+
+  it('frames a spliced instance and tags its tasks', () => {
+    const markup = panel(runView({
+      instances: [{ path: 'check', templateId: 'fact-check', templateName: 'fact-check', templateVersion: 1 }],
+      tasks: [
+        { id: 'draft', status: 'done', title: 'Draft', dependsOn: [] },
+        { id: 'check.extract', status: 'done', title: 'Extract', dependsOn: ['draft'], instance: 'check' },
+      ],
+    }))
+    expect(markup).toContain('check → fact-check')
+    expect(markup).toContain('>check<')
   })
 
   it('offers the aside jump only for a task that recorded a child Session', () => {
@@ -207,6 +234,26 @@ describe('readPreview', () => {
 
   it('reads nothing under review as undefined, not as a failure', () => {
     expect(readPreview({ preview: null })).toBeUndefined()
+  })
+
+  it('reads a draft whose task splices another template', () => {
+    const preview = readPreview({
+      preview: {
+        previewId: 'prev-2',
+        stagedAt: 1,
+        draft: {
+          name: 'article',
+          tasks: [
+            { id: 'draft', do: 'Write' },
+            { id: 'check', subPipeline: { templateId: 'fact-check', version: 2 }, depends_on: ['draft'] },
+          ],
+        },
+        target: { version: 1 },
+      },
+    })
+    expect(preview?.draft.tasks[1]?.subPipeline).toEqual({ templateId: 'fact-check', version: 2 })
+    expect(preview?.draft.tasks[1]?.do).toBeUndefined()
+    expect(previewTasks(preview as NonNullable<typeof preview>)[1]?.subtitle).toContain('fact-check')
   })
 
   it('drops a payload with no usable task', () => {
