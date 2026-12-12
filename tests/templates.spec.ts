@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildTemplateRecord, issueMessage, latestVersionAt, matchesFilter, taskDefinitionSchema, templateRecordSchema, templatesDomain, validateTemplate } from '../src/templates.ts'
-import type { TaskDefinition } from '../src/types.ts'
+import type { CheckSpec, ModelCheckSpec, TaskDefinition } from '../src/types.ts'
 
 const task = (id: string, depends_on?: string[]): TaskDefinition => ({
   id,
@@ -96,10 +96,10 @@ describe('template schema generations', () => {
     expect(parsed.versions[0]?.tasks[0]?.model).toBeUndefined()
   })
 
-  it('declares v7 while still accepting v1 through v6 rows', () => {
-    // v7 adds the optional sub-pipeline reference; every earlier row still reads.
-    expect(templatesDomain.version).toBe(7)
-    expect(templatesDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6])
+  it('declares v8 while still accepting v1 through v7 rows', () => {
+    // v8 adds the optional check node; every earlier row still reads.
+    expect(templatesDomain.version).toBe(8)
+    expect(templatesDomain.compatibleVersions).toEqual([1, 2, 3, 4, 5, 6, 7])
   })
 
   it('reads a row without lifecycle fields as a live template', () => {
@@ -305,9 +305,9 @@ describe('template references', () => {
 
   it('rejects a task that declares both a do and a reference, or neither', () => {
     const both: TaskDefinition = { id: 'a', do: 'work', subPipeline: { templateId: 'b' } }
-    expect(validateTemplate([both]).join(' ')).toContain('declare either `do` or `subPipeline`, not both')
+    expect(validateTemplate([both]).join(' ')).toContain('declare only one of `do`, `subPipeline`, or `checks`')
     const neither: TaskDefinition = { id: 'a' }
-    expect(validateTemplate([neither]).join(' ')).toContain('needs a `do` instruction or a `subPipeline` reference')
+    expect(validateTemplate([neither]).join(' ')).toContain('needs a `do` instruction, a `subPipeline` reference, or `checks`')
   })
 
   it('rejects execution settings on a reference, naming the field', () => {
@@ -324,5 +324,83 @@ describe('template references', () => {
     const parsed = taskDefinitionSchema.parse({ id: 'check', subPipeline: { templateId: 'fact-check' } })
     expect(parsed.subPipeline?.version).toBeUndefined()
     expect(() => taskDefinitionSchema.parse({ id: 'check', subPipeline: { templateId: 'fact-check', version: 0 } })).toThrow()
+  })
+})
+
+describe('check nodes', () => {
+  const modelCheck: CheckSpec = {
+    kind: 'model',
+    rubric: 'judge the design',
+    causes: [{ id: 'design-gap', when: 'the capacity plan is wrong', target: 'design' }],
+  }
+  const checked = (overrides: Partial<TaskDefinition> = {}): TaskDefinition[] => [
+    { id: 'design', do: 'write a design' },
+    { id: 'verify', depends_on: ['design'], checks: [modelCheck], ...overrides },
+  ]
+
+  it('accepts a check node that judges its dependency', () => {
+    expect(validateTemplate(checked())).toEqual([])
+  })
+
+  it('rejects a check node that also gates, outputs, or reads nothing', () => {
+    expect(validateTemplate(checked({ human: true })).join(' ')).toContain('a check node cannot set `human`')
+    expect(validateTemplate(checked({ output: 'a verdict' })).join(' ')).toContain('a check node cannot set `output`')
+    expect(validateTemplate([
+      { id: 'design', do: 'write a design' },
+      { id: 'verify', checks: [modelCheck] },
+    ]).join(' ')).toContain('a check node needs `depends_on`')
+  })
+
+  it('rejects a cause whose target is not one of the artifacts it reads', () => {
+    const stray: ModelCheckSpec = {
+      kind: 'model',
+      rubric: 'judge',
+      causes: [{ id: 'gap', when: 'somewhere else', target: 'requirements' }],
+    }
+    const violations = validateTemplate([
+      { id: 'requirements', do: 'collect' },
+      { id: 'design', do: 'write a design', depends_on: ['requirements'] },
+      { id: 'verify', depends_on: ['design'], checks: [stray] },
+    ])
+    expect(violations.join(' ')).toContain('not one of this check\'s dependencies')
+  })
+
+  it('rejects duplicate cause ids', () => {
+    const duplicated: ModelCheckSpec = {
+      kind: 'model',
+      rubric: 'judge',
+      causes: [
+        { id: 'gap', when: 'one', target: 'design' },
+        { id: 'gap', when: 'two', target: 'design' },
+      ],
+    }
+    expect(validateTemplate(checked({ checks: [duplicated] })).join(' ')).toContain('duplicate cause id "gap"')
+  })
+
+  it('rejects a check node that depends on another check node', () => {
+    const violations = validateTemplate([
+      { id: 'design', do: 'write a design' },
+      { id: 'verify', depends_on: ['design'], checks: [modelCheck] },
+      { id: 'verify2', depends_on: ['design', 'verify'], checks: [modelCheck] },
+    ])
+    expect(violations.join(' ')).toContain('cannot depend on another check node')
+  })
+
+  it('rejects a script check whose failure target is not an artifact it can read', () => {
+    const violations = validateTemplate([
+      { id: 'design', do: 'write a design' },
+      { id: 'verify', depends_on: ['design'], checks: [{ kind: 'script', run: 'pnpm test', onFail: { target: 'build' } }] },
+    ])
+    expect(violations.join(' ')).toContain('onFail.target')
+  })
+
+  it('rejects runtime fields on the check node itself', () => {
+    const violations = validateTemplate(checked({ model: 'm1' })).join(' ')
+    expect(violations).toContain('a check node starts no child Session of its own')
+    expect(violations).toContain('declare `model` on a model check inside `checks`')
+  })
+
+  it('rejects maxReturns outside a check node', () => {
+    expect(validateTemplate([{ id: 'a', do: 'work', maxReturns: 2 }]).join(' ')).toContain('only a check node can return work')
   })
 })

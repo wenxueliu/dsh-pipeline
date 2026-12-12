@@ -31,7 +31,8 @@ import { ReviewAction } from '../src/client/ReviewAction.tsx'
 import { en } from '../src/client/locales.ts'
 import type { PipelineKey } from '../src/client/locales.ts'
 import { fill } from '../src/client/locales.ts'
-import type { PipelineView } from '../src/client/wire.ts'
+import { TaskView } from '../src/client/TaskView.tsx'
+import type { IndexedRunView, PipelineView } from '../src/client/wire.ts'
 
 const t = (key: PipelineKey) => en[key]
 
@@ -298,6 +299,62 @@ describe('previewTasks', () => {
     expect(tasks[0]?.subtitle).toBe('m1')
     expect(tasks[0]?.detail).toBe('Research the topic')
     expect(tasks[0]?.instruction).toBe('notes')
+  })
+})
+
+describe('check nodes', () => {
+  it('labels a check node on the graph', () => {
+    const markup = renderToStaticMarkup(
+      <DagGraph tasks={[task({ id: 'verify', title: 'Verify', check: true, dependsOn: ['research'] })]} t={t} />,
+    )
+    expect(markup).toContain(en['dag.check'])
+  })
+
+  it('shows the declared checks and the latest verdicts on the task page', () => {
+    const run: IndexedRunView = {
+      runId: 'run-1',
+      sessionId: 'session-1',
+      templateId: 'tpl-1',
+      templateName: 'checked',
+      templateVersion: 1,
+      status: 'failed',
+      startedAt: 1,
+      tasks: [{
+        id: 'verify',
+        status: 'awaiting_human',
+        title: 'Verify',
+        dependsOn: ['design'],
+        check: true,
+        returns: 1,
+        verdicts: [{
+          index: 0,
+          kind: 'model',
+          pass: false,
+          cause: 'design-gap',
+          target: 'design',
+          reason: 'the capacity table is wrong',
+          evidence: { task: 'design', quote: 'assumes 32 concurrent runs' },
+        }],
+      }],
+    }
+    const markup = renderToStaticMarkup(
+      <TaskView
+        t={t}
+        locale="en"
+        run={run}
+        task={run.tasks[0] as IndexedRunView['tasks'][number]}
+        version={undefined}
+        onBack={() => undefined}
+        onSelectTask={() => undefined}
+        openSession={() => undefined}
+        openTemplate={() => undefined}
+      />,
+    )
+    expect(markup).toContain(en['task.check'])
+    expect(markup).toContain(en['task.checkResults'])
+    expect(markup).toContain(en['task.checkRejected'])
+    expect(markup).toContain('the capacity table is wrong')
+    expect(markup).toContain('assumes 32 concurrent runs')
   })
 })
 

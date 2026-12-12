@@ -91,6 +91,42 @@ Ending a gate by returning work to an earlier task: the target and every task
 downstream of it are reset into a new round.
 _Avoid_: rollback, revert, retry (that repeats one task inside a run)
 
+**Check node**:
+A node that judges the artifacts it depends on instead of producing one. It runs
+one or more checks in parallel and owns the gate its verdicts settle; a passing
+group releases its dependents, a rejection sends work back.
+_Avoid_: validator, evaluator, gate (that is the decision point, not the node)
+
+**Check**:
+One verifier inside a check node: a fresh child Session that judges a rubric
+(model check), or a command whose exit status decides (script check). Its output
+is a verdict, never an artifact.
+_Avoid_: grader, test, rule
+
+**Verdict**:
+A check's answer: pass, or a failure classified into one of the causes the check
+declares, with a quote the host can find in the artifact. A script check's
+verdict is its exit status.
+_Avoid_: result, score, output (the verdict is not an output)
+
+**Cause**:
+An authored failure label on a model check, carrying what it means and the node
+the work goes back to. A cause whose target is null means the failure is real
+but cannot be attributed, so a person decides.
+_Avoid_: reason, category, error code
+
+**Return budget**:
+How many times one check node may send work back automatically before the
+decision escalates. Distinct from both the retry budget and the rework round; a
+person's send-back does not spend it.
+_Avoid_: retries, attempts, rounds
+
+**Escalation**:
+A check gate switching from automatic settlement to a person: the budget is
+spent, the same failure repeated, or no check could attribute it. The run parks
+and the person accepts the rejected work or sends it back.
+_Avoid_: fallback, degrade, handoff
+
 **Rework round**:
 How many times a task has been sent back and re-run, one-based; a round is not
 an attempt, and being sent back does not spend the retry budget.

@@ -37,6 +37,54 @@ export type SubPipelineRef = {
   version?: number | undefined
 }
 
+/**
+ * One declared failure cause on a model check.
+ *
+ * The checker classifies into this list; the host routes the answer. `target`
+ * is the node the work goes back to, or `null` when this cause means "I cannot
+ * attribute this" and the decision belongs to a person.
+ */
+export type CheckCause = {
+  id: string
+  /** What this cause means, in the checker's words. It is the classification rubric. */
+  when: string
+  target: string | null
+}
+
+/** A verifier that judges artifacts in its own fresh child Session. */
+export type ModelCheckSpec = {
+  kind: 'model'
+  /** What the checker must judge, beyond the cause list. */
+  rubric: string
+  causes: CheckCause[]
+  /** Subagent provider override; the template default or run override fills the gap. */
+  agent?: string | undefined
+  model?: string | undefined
+  reasoningEffort?: string | undefined
+  maxTokens?: number | undefined
+  agentPreset?: string | undefined
+}
+
+/** A verifier that runs a command and judges by exit status. */
+export type ScriptCheckSpec = {
+  kind: 'script'
+  /** Command run through the host's shell executor, in the run's workspace. */
+  run: string
+  /** Working directory override; defaults to the owning Session's workspace. */
+  workdir?: string | undefined
+  /** Deadline for the command; capped by the host. */
+  timeoutMs?: number | undefined
+  /** Where work goes back when the command exits non-zero. */
+  onFail: {
+    target: string
+    /** What to tell the node that has to redo the work. */
+    reason?: string | undefined
+  }
+}
+
+/** One verifier inside a check node. */
+export type CheckSpec = ModelCheckSpec | ScriptCheckSpec
+
 /** One task in a template version. */
 export type TaskDefinition = {
   /** Unique within the template version; a reference's id also names its instance. */
@@ -79,6 +127,19 @@ export type TaskDefinition = {
    * upstream task. Absent means the node releases its dependents by itself.
    */
   human?: boolean | undefined
+  /**
+   * Verifiers this node runs in parallel instead of executing a `do`. Exactly one
+   * of `do`, `subPipeline`, and `checks` is declared. All checks passing releases
+   * the dependents; a failure sends the named target and its downstream back into
+   * a new round. The verdicts are never published into a dependent's context.
+   */
+  checks?: CheckSpec[] | undefined
+  /**
+   * How many times this check node may send work back automatically, before the
+   * decision escalates to a person. Absent reads as the host default; the host
+   * ceiling always wins.
+   */
+  maxReturns?: number | undefined
   /**
    * Public name of each dependency's output, keyed by its qualified id. Set by
    * expansion so a spliced task's prompt keeps the task ids its author wrote,

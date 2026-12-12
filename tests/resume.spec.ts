@@ -33,6 +33,19 @@ const plan = (overrides: Partial<ResumeSource> = {}, params: unknown = undefined
   planResume(source(overrides), template, params, overrides.templateVersion ?? 2)
 
 describe('planResume', () => {
+  it('carries a check node\'s spent return budget into the new run', () => {
+    const decision = plan({
+      tasks: [
+        { id: 'research', status: 'done', output: 'notes' },
+        { id: 'draft', status: 'failed', returns: 2 },
+        { id: 'review', status: 'skipped' },
+      ],
+    })
+    expect(decision.ok).toBe(true)
+    if (!decision.ok) return
+    expect(decision.plan.tasks[1]).toEqual({ id: 'draft', adopt: false, returns: 2 })
+  })
+
   it('adopts the finished tasks and re-runs the rest', () => {
     const decision = plan()
     expect(decision.ok).toBe(true)

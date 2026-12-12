@@ -19,6 +19,8 @@ import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { PipelineError } from './errors.ts'
+import { parseVerdict, renderCheckPrompt, validateVerdict } from './check.ts'
+import type { CheckHistoryEntry, CheckResult } from './check.ts'
 import { agentOptionsOf, resolveTaskConfig, toTaskRuntimeConfig } from './config.ts'
 import { expandVersion, rehydrateExpansion } from './expand.ts'
 import type { ResolvedTaskConfig, TaskRuntimeConfig } from './config.ts'
@@ -33,16 +35,18 @@ import { backoffFor, resolveRetry, shouldRetry } from './retry.ts'
 import type { ResolvedRetry, RetryCeiling } from './retry.ts'
 import { DagRun } from './run.ts'
 import type { GateDecision, OpenGate, TaskAdoption, TaskOutcome, TaskSeed, TaskTransition } from './run.ts'
-import { DEFAULT_RUN_PAGE, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
-import type { RunIndexRecord } from './run-index.ts'
+import { DEFAULT_RUN_PAGE, foldCheckResult, foldTaskChange, repairLoadedRun, runsDomain } from './run-index.ts'
+import type { IndexedVerdict, RunIndexRecord } from './run-index.ts'
 import type { ExpansionSnapshot, TaskRetryRecord } from './records.ts'
 import { buildTemplateRecord, issueMessages, latestVersionAt, matchesFilter, taskDefinitionSchema, templateDefaultsSchema, templatesDomain, validateTemplate } from './templates.ts'
 import type { TemplateRecord } from './templates.ts'
-import { gateWarning, outputWarning, parallelWarning, renderDraftMarkdown } from './preview.ts'
+import { checkWarning, gateWarning, outputWarning, parallelWarning, renderDraftMarkdown } from './preview.ts'
 import type { DraftTarget, StagedPreview, TemplateDraft, TemplateInspection } from './preview.ts'
 import type {
   CreateTemplateInput,
   GateDecisionRequest,
+  ModelCheckSpec,
+  ScriptCheckSpec,
   ResumeRunRequest,
   RunStatus,
   RunView,
@@ -94,6 +98,18 @@ export interface Config {
   maxNestedDepth: number
   /** Maximum tasks an expansion may produce. */
   maxExpandedTasks: number
+  /**
+   * Whether a durable template may run a command as a script check. Off by
+   * default: a template that can run arbitrary commands is a wider permission
+   * surface than one that can only start child Sessions.
+   */
+  allowScriptChecks: boolean
+  /** Hard cap on any check node's automatic returns, in any template. */
+  maxCheckReturns: number
+  /** How many checks one node may run at once. */
+  maxParallelChecks: number
+  /** Hard cap on a script check's own timeout, in milliseconds. */
+  maxCheckTimeoutMs: number
 }
 
 /** The catalog as expansion reads it: archived rows included, versions immutable. */
@@ -124,6 +140,11 @@ interface LaunchPlan {
   /** Outputs a resumed run adopts instead of executing, keyed by task id. */
   adopt?: ReadonlyMap<string, TaskAdoption> | undefined
   /**
+   * States the new scheduler starts from, for a resume that must carry a check
+   * node's spent return budget. Adopted tasks do not need one.
+   */
+  seed?: ReadonlyMap<string, TaskSeed> | undefined
+  /**
    * Present when this is a re-entry rather than a new run: the run already has
    * its records and its catalog row, so nothing is written and the graph is
    * driven from the state the Session log recorded.
@@ -150,6 +171,10 @@ export class PipelineService extends Service {
     maxRetryBackoffMs: z.number().default(30_000),
     maxNestedDepth: z.number().default(3),
     maxExpandedTasks: z.number().default(128),
+    allowScriptChecks: z.boolean().default(false),
+    maxCheckReturns: z.number().default(3),
+    maxParallelChecks: z.number().default(4),
+    maxCheckTimeoutMs: z.number().default(600_000),
   })
 
   private readonly resolved: Config
@@ -195,6 +220,9 @@ export class PipelineService extends Service {
     const maxRetryBackoffMs = config.maxRetryBackoffMs ?? 30_000
     const maxNestedDepth = config.maxNestedDepth ?? 3
     const maxExpandedTasks = config.maxExpandedTasks ?? 128
+    const maxCheckReturns = config.maxCheckReturns ?? 3
+    const maxParallelChecks = config.maxParallelChecks ?? 4
+    const maxCheckTimeoutMs = config.maxCheckTimeoutMs ?? 600_000
     if (!Number.isSafeInteger(maxConcurrentTasks) || maxConcurrentTasks < 1) {
       throw new Error(`dsh-pipeline: maxConcurrentTasks must be a positive integer, got ${String(maxConcurrentTasks)}`)
     }
@@ -213,6 +241,15 @@ export class PipelineService extends Service {
     if (!Number.isSafeInteger(maxExpandedTasks) || maxExpandedTasks < 1) {
       throw new Error(`dsh-pipeline: maxExpandedTasks must be a positive integer, got ${String(maxExpandedTasks)}`)
     }
+    if (!Number.isSafeInteger(maxCheckReturns) || maxCheckReturns < 0 || maxCheckReturns > 5) {
+      throw new Error(`dsh-pipeline: maxCheckReturns must be an integer between 0 and 5, got ${String(maxCheckReturns)}`)
+    }
+    if (!Number.isSafeInteger(maxParallelChecks) || maxParallelChecks < 1 || maxParallelChecks > 8) {
+      throw new Error(`dsh-pipeline: maxParallelChecks must be an integer between 1 and 8, got ${String(maxParallelChecks)}`)
+    }
+    if (!Number.isFinite(maxCheckTimeoutMs) || maxCheckTimeoutMs <= 0) {
+      throw new Error(`dsh-pipeline: maxCheckTimeoutMs must be a positive number, got ${String(maxCheckTimeoutMs)}`)
+    }
     this.resolved = {
       defaultProvider: config.defaultProvider ?? 'spawn',
       maxConcurrentTasks,
@@ -221,6 +258,10 @@ export class PipelineService extends Service {
       maxRetryBackoffMs,
       maxNestedDepth,
       maxExpandedTasks,
+      allowScriptChecks: config.allowScriptChecks ?? false,
+      maxCheckReturns,
+      maxParallelChecks,
+      maxCheckTimeoutMs,
     }
     this.retryCeiling = { maxAttempts: maxTaskAttempts, maxBackoffMs: maxRetryBackoffMs }
   }
@@ -281,7 +322,7 @@ export class PipelineService extends Service {
     // the host cannot honour should never reach the catalog in the first place.
     for (const task of parsed.tasks) violations.push(...this.inspectTaskConfig(task, parsed.defaults))
     if (violations.length > 0) return { violations, warnings: [], target, markdown: renderDraftMarkdown(draft, target) }
-    const warnings = [parallelWarning(parsed.tasks), outputWarning(parsed.tasks), gateWarning(parsed.tasks)]
+    const warnings = [parallelWarning(parsed.tasks), outputWarning(parsed.tasks), gateWarning(parsed.tasks), checkWarning(parsed.tasks)]
       .filter((warning): warning is string => warning !== undefined)
     return { violations, warnings, draft, target, markdown: renderDraftMarkdown(draft, target, warnings) }
   }
@@ -346,11 +387,44 @@ export class PipelineService extends Service {
     // A reference starts no child Session; its targets' providers are checked by
     // the run's expansion preflight instead.
     if (task.subPipeline !== undefined) return []
+    if (task.checks !== undefined) {
+      const problems: string[] = []
+      const script = this.scriptCheckProblem(task)
+      if (script !== undefined) problems.push(`task "${task.id}": ${script}`)
+      task.checks.forEach((check, index) => {
+        if (check.kind !== 'model') return
+        const resolved = toTaskRuntimeConfig(resolveTaskConfig(checkAsTask(task.id, index, check), {
+          defaultProvider: this.resolved.defaultProvider,
+          ...defaults === undefined ? {} : { defaults },
+        }))
+        problems.push(...this.providerProblems(resolved).map(problem => `task "${task.id}" check #${String(index)}: ${problem}`))
+      })
+      return problems
+    }
     const resolved = toTaskRuntimeConfig(resolveTaskConfig(task, {
       defaultProvider: this.resolved.defaultProvider,
       ...defaults === undefined ? {} : { defaults },
     }))
     return this.providerProblems(resolved).map(problem => `task "${task.id}": ${problem}`)
+  }
+
+  /**
+   * Report why this host cannot run a task's script checks, if it cannot.
+   *
+   * Checked at authoring and again at run start: a profile can drop the shell
+   * service or turn the feature off between the two.
+   * @param task - the task, possibly a check node.
+   * @returns a message, or undefined when every script check could run.
+   */
+  private scriptCheckProblem(task: TaskDefinition): string | undefined {
+    if (task.checks?.some(check => check.kind === 'script') !== true) return undefined
+    if (!this.resolved.allowScriptChecks) {
+      return 'script checks are disabled by this host (allowScriptChecks); use a model check, or ask the operator to enable them'
+    }
+    if (this.ctx.get('shell') === undefined) {
+      return 'this host has no shell executor, so a script check cannot run'
+    }
+    return undefined
   }
 
   /**
@@ -606,6 +680,7 @@ export class PipelineService extends Service {
           id: task.id,
           status: task.status,
           ...task.output === undefined ? {} : { output: task.output },
+          ...task.returns === undefined ? {} : { returns: task.returns },
         })),
       },
       graphTasks,
@@ -620,10 +695,16 @@ export class PipelineService extends Service {
       )
     }
     const adopt = new Map<string, TaskAdoption>()
+    const seed = new Map<string, TaskSeed>()
     for (const task of decision.plan.tasks) {
       // A resume's adoption is a carry-over from another run and says so; a
       // re-entry into the same run adopts its own steps and does not.
       if (task.adopt) adopt.set(task.id, { output: task.output, restored: true })
+      else if (task.returns !== undefined && task.returns > 0) {
+        // The new run continues the same check node; its spent budget comes
+        // across so a restart cannot hand the loop a fresh allowance.
+        seed.set(task.id, { status: 'pending', returns: task.returns })
+      }
     }
     return this.launch(agent, {
       record,
@@ -632,6 +713,7 @@ export class PipelineService extends Service {
       ...request.agent === undefined ? {} : { provider: request.agent },
       resumedFrom: predecessor.runId,
       adopt,
+      ...seed.size === 0 ? {} : { seed },
       ...predecessor.expansion === undefined ? {} : { expansion: predecessor.expansion },
     })
   }
@@ -690,6 +772,7 @@ export class PipelineService extends Service {
     for (const instance of instances) defaultsByInstance.set(instance.path, instance.defaults)
     const configs = new Map<string, ResolvedTaskConfig>()
     const runtimes = new Map<string, TaskRuntimeConfig>()
+    const checkRuntimes = new Map<string, TaskRuntimeConfig>()
     const retries = new Map<string, ResolvedRetry>()
     for (const task of graph) {
       const definition = task.definition
@@ -704,6 +787,20 @@ export class PipelineService extends Service {
       runtimes.set(definition.id, runtime)
       retries.set(definition.id, resolveRetry(definition.retry, defaults?.retry, this.retryCeiling))
       this.assertProviderSupports(runtime, definition.id)
+      const scriptProblem = this.scriptCheckProblem(definition)
+      if (scriptProblem !== undefined) {
+        throw new PipelineError(scriptProblem, 'PIPELINE_CAPABILITY_UNAVAILABLE', { violations: [`task "${definition.id}": ${scriptProblem}`] })
+      }
+      for (const [index, check] of (definition.checks ?? []).entries()) {
+        if (check.kind !== 'model') continue
+        const checkRuntime = toTaskRuntimeConfig(resolveTaskConfig(checkAsTask(definition.id, index, check), {
+          defaultProvider: this.resolved.defaultProvider,
+          ...defaults === undefined ? {} : { defaults },
+          ...plan.provider === undefined ? {} : { runProvider: plan.provider },
+        }))
+        checkRuntimes.set(checkKey(definition.id, index), checkRuntime)
+        this.assertProviderSupports(checkRuntime, `${definition.id}#check${String(index)}`)
+      }
     }
     const session = agent.session
     const reenter = plan.reenter
@@ -776,6 +873,7 @@ export class PipelineService extends Service {
           ...runtime?.model === undefined ? {} : { model: runtime.model },
           ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
           ...definition.human === true ? { human: true } : {},
+          ...definition.checks === undefined ? {} : { check: true },
           ...definition.owner === undefined ? {} : { owner: definition.owner },
           ...task.instance === '' ? {} : { instance: task.instance },
         })
@@ -797,6 +895,7 @@ export class PipelineService extends Service {
         ...runtime?.model === undefined ? {} : { model: runtime.model },
         ...runtime?.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
         ...definition.human === true ? { human: true } : {},
+        ...definition.checks === undefined ? {} : { check: true },
         ...definition.owner === undefined ? {} : { owner: definition.owner },
         ...task.instance === '' ? {} : { instance: task.instance },
       }
@@ -827,9 +926,20 @@ export class PipelineService extends Service {
       ...plan.params === undefined ? {} : { params: plan.params },
       maxConcurrentTasks: this.resolved.maxConcurrentTasks,
       ...plan.adopt === undefined ? {} : { adopt: plan.adopt },
+      ...plan.seed === undefined ? {} : { initial: plan.seed },
       ...reenter === undefined ? {} : { initial: reenter.initial },
       execute: (task, prompt, signal, started, attempt) =>
         this.executeTask(runId, runtimes.get(task.id), parentOfTask(), task, prompt, signal, started, attempt),
+      executeChecks: (task, artifacts, history, signal, started) =>
+        this.executeChecks(runId, task, checkRuntimes, parentOfTask(), artifacts, history, signal, started),
+      maxCheckReturns: this.resolved.maxCheckReturns,
+      maxCheckParallelism: Math.min(this.resolved.maxParallelChecks, this.resolved.maxConcurrentTasks),
+      onCheckResult: (taskId, round, result) => {
+        this.record(() => {
+          appendPluginRecord(session, 'plugin:dsh-pipeline/check', checkRecordOf(runId, taskId, round, result))
+        })
+        this.applyIndex(runId, record => foldCheckResult(record, taskId, verdictOf(round, result)))
+      },
       decideRetry: (task, failure, attempt) => {
         const policy = retries.get(task.id)
         if (policy === undefined || !shouldRetry(policy, failure, attempt)) return undefined
@@ -1069,6 +1179,8 @@ export class PipelineService extends Service {
         ...task.output === undefined ? {} : { output: task.output },
         ...task.attempts === undefined ? {} : { attempt: task.attempts },
         ...task.round === undefined ? {} : { round: task.round },
+        ...task.returns === undefined ? {} : { returns: task.returns },
+        ...task.check === true && task.status === 'awaiting_human' ? { escalated: true } : {},
       })
     }
     this.ctx.logger.info(`dsh-pipeline: re-entering run ${runId}, which was waiting at a human gate`)
@@ -1640,6 +1752,209 @@ export class PipelineService extends Service {
   }
 
   /**
+   * Run a check node's verifiers in parallel.
+   *
+   * A model check is a fresh child Session with a generated prompt; a script
+   * check is a command through the host's shell executor. Each answer is
+   * normalized to a {@link CheckResult}; validation and aggregation belong to the
+   * scheduler, which owns the graph and the return budget.
+   * @param runId - the run this node belongs to, for labels.
+   * @param task - the check node.
+   * @param checkRuntimes - resolved child configuration per `taskId#index`.
+   * @param root - the agent that parents every child of this run.
+   * @param artifacts - the artifacts under review.
+   * @param history - earlier rounds of this node.
+   * @param signal - aborts on run abort.
+   * @param started - reports a model check's child Session.
+   * @returns one result per check, in declaration order.
+   */
+  private async executeChecks(
+    runId: string,
+    task: TaskDefinition,
+    checkRuntimes: ReadonlyMap<string, TaskRuntimeConfig>,
+    root: Agent,
+    artifacts: ReadonlyMap<string, string>,
+    history: readonly CheckHistoryEntry[],
+    signal: AbortSignal,
+    started: (index: number, childSessionId: string, provider: string) => void,
+  ): Promise<readonly CheckResult[]> {
+    const checks = task.checks ?? []
+    // Bounded, not unbounded: a group's children are still this host's children,
+    // so `maxParallelChecks` caps what one node may start at once.
+    const parallelism = Math.min(this.resolved.maxParallelChecks, this.resolved.maxConcurrentTasks)
+    return mapLimit(checks, parallelism, async (check, index): Promise<CheckResult> => {
+      if (check.kind === 'script') return this.executeScriptCheck(index, check, root, signal)
+      const runtime = checkRuntimes.get(checkKey(task.id, index)) ?? { provider: this.resolved.defaultProvider }
+      const prompt = renderCheckPrompt(task, check, artifacts, history)
+      const outcome = await this.executeModelCheck(
+        runId,
+        task.id,
+        index,
+        runtime,
+        root,
+        prompt,
+        signal,
+        (childSessionId, provider) => started(index, childSessionId, provider),
+      )
+      if (!outcome.ok) return { index, kind: 'model', mechanical: outcome.problem }
+      const parsed = parseVerdict(outcome.output)
+      if (!parsed.ok) return { index, kind: 'model', mechanical: parsed.problem }
+      const validated = validateVerdict(parsed.value, {
+        check,
+        artifacts,
+        ancestry: task.depends_on ?? [],
+      })
+      if (!validated.ok) return { index, kind: 'model', mechanical: validated.problem }
+      const verdict = validated.verdict
+      if (verdict.pass) return { index, kind: 'model', pass: true }
+      return {
+        index,
+        kind: 'model',
+        pass: false,
+        cause: verdict.cause,
+        target: verdict.target,
+        reason: verdict.reason,
+        evidence: verdict.evidence,
+      }
+    })
+  }
+
+  /**
+   * Run one model check in its own child Session.
+   *
+   * The child gets exactly the generated prompt and nothing else from the run,
+   * which is what makes its verdict independent of the node it judges.
+   * @param runId - the run, for the label.
+   * @param taskId - the check node.
+   * @param index - position in the node's `checks` array.
+   * @param runtime - the resolved child configuration.
+   * @param root - the agent to parent the child.
+   * @param prompt - the generated check prompt.
+   * @param signal - aborts on run abort.
+   * @param started - reports the published child Session.
+   * @returns the child's text, or why no usable answer was produced.
+   */
+  private async executeModelCheck(
+    runId: string,
+    taskId: string,
+    index: number,
+    runtime: TaskRuntimeConfig,
+    root: Agent,
+    prompt: string,
+    signal: AbortSignal,
+    started: (childSessionId: string, provider: string) => void,
+  ): Promise<{ ok: true; output: string } | { ok: false; problem: string }> {
+    const deadline = AbortSignal.timeout(this.resolved.taskTimeoutMs)
+    const checkSignal = AbortSignal.any([signal, deadline])
+    const provider = runtime.provider
+    const agentOptions = agentOptionsOf(runtime)
+    let activation: SubagentActivation
+    try {
+      activation = await this.ctx.subagents.startActivation({
+        provider,
+        label: `pipeline ${runId} ${taskId}#check${String(index)}`,
+        delivery: 'caller',
+        parent: root,
+        prompt: [{ type: 'text', text: prompt }],
+        signal: checkSignal,
+        ...runtime.agentPreset === undefined ? {} : { agentPreset: runtime.agentPreset },
+        ...agentOptions === undefined ? {} : { agentOptions },
+      })
+    } catch (error: unknown) {
+      return { ok: false, problem: `the check could not start: ${renderError(error)}` }
+    }
+    started(activation.childId, provider)
+    let failure: string | undefined
+    const stopWatching = this.ctx.on('session/event', (session, event) => {
+      if (session.id !== activation.childId || event.type !== 'turn/end') return
+      const reason = event.data.reason
+      if (reason.kind !== 'error') return
+      const message = reason.error.message.trim()
+      if (message !== '') failure = message
+    })
+    try {
+      const result = await Promise.race([activation.result, rejectionOnAbort(checkSignal)])
+      if (result.stopReason !== 'completed') {
+        return {
+          ok: false,
+          problem: result.diagnostic ?? failure ?? `the check stopped with ${result.stopReason}`,
+        }
+      }
+      const output = result.output.filter(block => block.type === 'text').map(block => block.text).join('')
+      if (output.trim() === '') return { ok: false, problem: 'the check completed without a verdict' }
+      return { ok: true, output }
+    } catch (error: unknown) {
+      const timedOut = deadline.aborted && !signal.aborted
+      return {
+        ok: false,
+        problem: timedOut
+          ? 'the check timed out before it produced a verdict'
+          : failure ?? renderError(error),
+      }
+    } finally {
+      stopWatching()
+      await activation.dispose().catch((error: unknown) => {
+        this.ctx.logger.warn(`dsh-pipeline: disposing check "${taskId}" failed: ${renderError(error)}`)
+      })
+    }
+  }
+
+  /**
+   * Run one script check through the host's shell executor.
+   *
+   * Exit status is the verdict: zero passes, non-zero rejects. Everything that
+   * prevents the command from running at all — a disabled feature, no executor, a
+   * timeout, an abort, a sandbox denial — is a mechanical failure, because it is
+   * not evidence about the work.
+   * @param index - position in the node's `checks` array.
+   * @param check - the script check.
+   * @param root - the agent whose workspace the command runs in.
+   * @param signal - aborts on run abort.
+   * @returns the check's result.
+   */
+  private async executeScriptCheck(
+    index: number,
+    check: ScriptCheckSpec,
+    root: Agent,
+    signal: AbortSignal,
+  ): Promise<CheckResult> {
+    if (!this.resolved.allowScriptChecks) {
+      return { index, kind: 'script', mechanical: 'script checks are disabled by this host\'s configuration (allowScriptChecks)' }
+    }
+    const shell = this.ctx.get('shell') as ShellService | undefined
+    if (shell === undefined) return { index, kind: 'script', mechanical: 'this host has no shell executor' }
+    const workdir = check.workdir ?? root.session.header.cwd
+    try {
+      const spec = shell.resolve({
+        command: check.run,
+        ...workdir === undefined ? {} : { workdir },
+        timeoutMs: Math.min(check.timeoutMs ?? this.resolved.maxCheckTimeoutMs, this.resolved.maxCheckTimeoutMs),
+        signal,
+      })
+      const run = await (await shell.execute(spec)).result()
+      if (run.aborted) return { index, kind: 'script', mechanical: 'the run was aborted while the command was running' }
+      if (run.timedOut) return { index, kind: 'script', mechanical: `the command timed out after ${String(run.timeoutMs)}ms` }
+      if (run.sandbox?.denied === true) {
+        return { index, kind: 'script', mechanical: 'the sandbox denied a file operation the command needed' }
+      }
+      if (run.exitCode === 0) return { index, kind: 'script', pass: true }
+      const stderrTail = tail(run.stderr.text, 2_000)
+      return {
+        index,
+        kind: 'script',
+        pass: false,
+        cause: null,
+        target: check.onFail.target,
+        reason: check.onFail.reason ?? `the command exited with ${run.exitCode === null ? 'a signal' : String(run.exitCode)}`,
+        ...run.exitCode === null ? {} : { exitCode: run.exitCode },
+        ...stderrTail === '' ? {} : { stderrTail },
+      }
+    } catch (error: unknown) {
+      return { index, kind: 'script', mechanical: `the command could not run: ${renderError(error)}` }
+    }
+  }
+
+  /**
    * Attach the envelope a skip or an exhausted retry deserves.
    *
    * The scheduler reports *that* a task was skipped or failed; only the service
@@ -1821,6 +2136,167 @@ function withPresentedGates(run: RunView, dag: { presentedGates(): ReadonlySet<s
   }
 }
 
+
+/** Key one check's resolved runtime by its node and position. */
+function checkKey(taskId: string, index: number): string {
+  return `${taskId}#${index}`
+}
+
+/**
+ * Build the synthetic task a model check resolves its runtime from.
+ *
+ * A check carries the same provider/model knobs a task does, so it reuses the
+ * same four-layer resolver instead of growing a second one.
+ * @param taskId - the check node.
+ * @param index - position in the node's `checks` array.
+ * @param check - the model check.
+ * @returns a task shape with only the runtime fields that check declares.
+ */
+function checkAsTask(taskId: string, index: number, check: ModelCheckSpec): TaskDefinition {
+  return {
+    id: `${taskId}#check${String(index)}`,
+    do: 'verify',
+    ...check.agent === undefined ? {} : { agent: check.agent },
+    ...check.model === undefined ? {} : { model: check.model },
+    ...check.reasoningEffort === undefined ? {} : { reasoningEffort: check.reasoningEffort },
+    ...check.maxTokens === undefined ? {} : { maxTokens: check.maxTokens },
+    ...check.agentPreset === undefined ? {} : { agentPreset: check.agentPreset },
+  }
+}
+
+/**
+ * Shape one check result as the append-only record the projection replays.
+ * @param runId - the run.
+ * @param taskId - the check node.
+ * @param round - the round the result belongs to.
+ * @param result - what that check found.
+ * @returns the record payload.
+ */
+function checkRecordOf(
+  runId: string,
+  taskId: string,
+  round: number,
+  result: CheckResult,
+): {
+  version: 1
+  runId: string
+  taskId: string
+  round: number
+  index: number
+  kind: 'model' | 'script'
+  pass: boolean
+  cause?: string
+  target?: string | null
+  reason?: string
+  evidence?: { task: string; quote: string }
+  exitCode?: number
+  stderrTail?: string
+  mechanical?: string
+} {
+  const base = { version: 1 as const, runId, taskId, round, index: result.index, kind: result.kind }
+  if ('mechanical' in result) return { ...base, pass: false, mechanical: result.mechanical }
+  if (result.pass) return { ...base, pass: true }
+  return {
+    ...base,
+    pass: false,
+    ...result.cause === null || result.cause === undefined ? {} : { cause: result.cause },
+    ...result.target === null ? {} : { target: result.target },
+    reason: result.reason,
+    ...result.evidence === undefined ? {} : { evidence: result.evidence },
+    ...result.exitCode === undefined ? {} : { exitCode: result.exitCode },
+    ...result.stderrTail === undefined ? {} : { stderrTail: result.stderrTail },
+  }
+}
+
+/**
+ * Shape one check result as the catalog's compact verdict.
+ * @param round - the round it belongs to.
+ * @param result - what that check found.
+ * @returns the verdict row.
+ */
+function verdictOf(round: number, result: CheckResult): IndexedVerdict {
+  const base = { index: result.index, kind: result.kind, round }
+  if ('mechanical' in result) return { ...base, pass: false, mechanical: result.mechanical }
+  if (result.pass) return { ...base, pass: true }
+  return {
+    ...base,
+    pass: false,
+    ...result.cause === null || result.cause === undefined ? {} : { cause: result.cause },
+    ...result.target === null ? {} : { target: result.target },
+    reason: result.reason,
+    ...result.evidence === undefined ? {} : { evidence: result.evidence },
+    ...result.exitCode === undefined ? {} : { exitCode: result.exitCode },
+    ...result.stderrTail === undefined ? {} : { stderrTail: result.stderrTail },
+  }
+}
+
+/** One completed shell run, as this plugin reads it. */
+interface ShellRunOutcome {
+  readonly exitCode: number | null
+  readonly timedOut: boolean
+  readonly aborted: boolean
+  readonly timeoutMs: number
+  readonly stdout: { readonly text: string }
+  readonly stderr: { readonly text: string }
+  readonly sandbox?: { readonly denied: boolean } | undefined
+}
+
+/** The shell executor's handle for one spawn. */
+interface ShellHandle {
+  result(): Promise<ShellRunOutcome>
+}
+
+/** The `ctx.shell` capability seam, narrowed to what a script check needs. */
+interface ShellService {
+  resolve(request: {
+    command: string
+    workdir?: string
+    timeoutMs?: number
+    signal?: AbortSignal
+  }): unknown
+  execute(spec: unknown): Promise<ShellHandle>
+}
+
+/**
+ * Run an async mapper over a list with a concurrency limit, preserving order.
+ *
+ * `Promise.all` alone would let one check node start more children than the host
+ * allows; a queue keeps the node's own budget honest without a second scheduler.
+ * @param items - the items to map.
+ * @param limit - most entries allowed in flight; at least one.
+ * @param fn - the async mapper.
+ * @returns the results, in input order.
+ */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (true) {
+      const index = next
+      next += 1
+      const item = items[index]
+      if (item === undefined) return
+      results[index] = await fn(item, index)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+/**
+ * Keep the tail of a command's stderr as evidence.
+ * @param text - captured stderr.
+ * @param limit - longest text to keep.
+ * @returns the last `limit` characters, or the text unchanged when it fits.
+ */
+function tail(text: string, limit: number): string {
+  const trimmed = text.trim()
+  return trimmed.length <= limit ? trimmed : `…${trimmed.slice(-limit)}`
+}
 
 /** Reject when the signal aborts, carrying its reason. */
 function rejectionOnAbort(signal: AbortSignal): Promise<never> {

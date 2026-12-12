@@ -89,9 +89,11 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
     const runsOn = reference === undefined
       ? [task.agent, task.model].filter((value): value is string => value !== undefined).join(' / ')
       : `splices \`${reference.templateId}\`${reference.version === undefined ? ' (current)' : ` v${String(reference.version)}`}`
-    const instruction = reference === undefined
-      ? escapeCell((task.do ?? '').split('\n', 1)[0] ?? '')
-      : `→ \`${reference.templateId}\` — tasks join the graph at run start`
+    const instruction = reference !== undefined
+      ? `→ \`${reference.templateId}\` — tasks join the graph at run start`
+      : task.checks === undefined
+        ? escapeCell((task.do ?? '').split('\n', 1)[0] ?? '')
+        : `checks the artifacts it reads (${String(task.checks.length)})`
     const row = [
       String(index + 1),
       `\`${task.id}\`: ${instruction}`,
@@ -99,7 +101,7 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
       task.depends_on === undefined || task.depends_on.length === 0 ? '—' : task.depends_on.map(id => `\`${id}\``).join(', '),
       runsOn === '' ? 'template default' : runsOn,
       task.output === undefined || task.output === '' ? '—' : escapeCell(task.output),
-      task.human === true ? 'waits for you' : '—',
+      task.human === true ? 'waits for you' : task.checks === undefined ? '—' : `check ×${String(task.checks.length)}`,
     ]
     lines.push(`| ${row.join(' | ')} |`)
   })
@@ -117,6 +119,15 @@ export function renderDraftMarkdown(draft: TemplateDraft, target: DraftTarget, w
   if (gated.length > 0) {
     lines.push('')
     lines.push(`**Human gates.** ${gated.join(', ')}. A gated task still runs; its dependents wait until you approve it, or send the work back to an earlier task with your reason. Sending work back reruns that task and everything downstream of it.`)
+  }
+  const checked = draft.tasks.filter(task => task.checks !== undefined && task.checks.length > 0)
+  if (checked.length > 0) {
+    lines.push('')
+    const described = checked.map(task => {
+      const returns = task.maxReturns === undefined ? '' : `, at most ${String(task.maxReturns)} automatic return${task.maxReturns === 1 ? '' : 's'}`
+      return `\`${task.id}\` (${String(task.checks?.length ?? 0)} check${(task.checks?.length ?? 0) === 1 ? '' : 's'}${returns})`
+    })
+    lines.push(`**Checks.** ${described.join(', ')}. A check node runs its verifiers in parallel; all must pass before its dependents start, and a rejection sends the target its cause names back into a new round. The verdicts are never given to downstream tasks.`)
   }
   // A retry policy spends money the user is approving, so it belongs on the card
   // rather than only in the JSON behind the Config tab.
@@ -230,6 +241,52 @@ export function outputWarning(tasks: readonly TaskDefinition[]): string | undefi
   const missing = tasks.filter(task => task.output === undefined || task.output.trim() === '').map(task => task.id)
   if (missing.length === 0 || missing.length === tasks.length) return undefined
   return `no expected output for ${missing.map(id => `\`${id}\``).join(', ')}; a downstream task that reads their output has no hint about its shape.`
+}
+
+/**
+ * Note check-node arrangement problems that are legal but usually mistakes.
+ *
+ * A check is optional, so none of these block a commit: a task may legitimately
+ * read a producer without waiting for its check, a check may be a final assertion
+ * with no dependents, and a task may read no artifact at all. They are worth one
+ * line each because the failure mode — a check that gates nothing — is invisible
+ * in a passing run.
+ * @param tasks - the draft's tasks.
+ * @returns the notes, joined; undefined when no check has an issue.
+ */
+export function checkWarning(tasks: readonly TaskDefinition[]): string | undefined {
+  const checks = tasks.filter(task => task.checks !== undefined && task.checks.length > 0)
+  if (checks.length === 0) return undefined
+  const checkIds = new Set(checks.map(task => task.id))
+  const depsOf = (task: TaskDefinition): readonly string[] => task.depends_on ?? []
+  const notes: string[] = []
+  for (const check of checks) {
+    const subjects = new Set(depsOf(check))
+    const bypass = tasks.filter(task => task.id !== check.id && !checkIds.has(task.id)
+      && !depsOf(task).includes(check.id)
+      && depsOf(task).some(dependency => subjects.has(dependency)))
+    if (bypass.length > 0) {
+      notes.push(`${bypass.map(task => `\`${task.id}\``).join(', ')} read what ${`\`${check.id}\``} verifies but do not depend on it, so it does not gate them.`)
+    }
+  }
+  const dangling = checks.filter(check => !tasks.some(task => depsOf(task).includes(check.id)))
+  if (dangling.length > 0) {
+    notes.push(`${dangling.map(task => `\`${task.id}\``).join(', ')} verify but no task depends on ${dangling.length === 1 ? 'it' : 'them'}, so the verdict changes nothing downstream.`)
+  }
+  const checkOnly = tasks.filter(task => {
+    const dependencies = depsOf(task)
+    return dependencies.length > 0 && dependencies.every(dependency => checkIds.has(dependency))
+  })
+  if (checkOnly.length > 0) {
+    notes.push(`${checkOnly.map(task => `\`${task.id}\``).join(', ')} depend only on checks, so they receive no artifact; add the task whose output they read.`)
+  }
+  const unexplained = checks.flatMap(check => (check.checks ?? [])
+    .filter(entry => entry.kind === 'script' && entry.onFail.reason === undefined)
+    .map(() => `\`${check.id}\``))
+  if (unexplained.length > 0) {
+    notes.push(`${unexplained.join(', ')} has a script check with no \`on_fail.reason\`; the task that has to redo the work will be told only the exit status.`)
+  }
+  return notes.length === 0 ? undefined : notes.join(' ')
 }
 
 /**

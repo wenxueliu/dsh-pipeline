@@ -102,6 +102,10 @@ async function mount(): Promise<Mounted> {
     maxRetryBackoffMs: 0,
     maxNestedDepth: 3,
     maxExpandedTasks: 64,
+    allowScriptChecks: false,
+    maxCheckReturns: 3,
+    maxParallelChecks: 4,
+    maxCheckTimeoutMs: 600_000,
   })
   return {
     ctx,

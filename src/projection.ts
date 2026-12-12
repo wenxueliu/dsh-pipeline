@@ -9,7 +9,7 @@ import { z } from 'zod'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { pluginRecordOf } from '@deepseek-ai/dsh-session'
-import { expansionSnapshotSchema, gateRecordSchema, runRecordSchema, runStatusRecordSchema, taskRecordSchema } from './records.ts'
+import { checkRecordSchema, expansionSnapshotSchema, gateRecordSchema, runRecordSchema, runStatusRecordSchema, taskRecordSchema } from './records.ts'
 import type { GateView } from './types.ts'
 
 /** Runs retained per Session; older runs fall out of memory-only projection state. */
@@ -25,6 +25,21 @@ const failureEnvelopeSchema = z.object({
   observedAt: z.number(),
   evidence: z.record(z.string(), z.string()).optional(),
   causedBy: z.array(z.string().min(1)).optional(),
+})
+
+const checkVerdictSchema = z.object({
+  index: z.number().int().nonnegative(),
+  kind: z.enum(['model', 'script']),
+  pass: z.boolean(),
+  cause: z.string().optional(),
+  target: z.string().nullable().optional(),
+  reason: z.string().optional(),
+  evidence: z.object({ task: z.string(), quote: z.string() }).optional(),
+  exitCode: z.number().int().optional(),
+  stderrTail: z.string().optional(),
+  mechanical: z.string().optional(),
+  /** The round this result belongs to; absent reads as the task's round. */
+  round: z.number().int().positive().optional(),
 })
 
 const taskViewSchema = z.object({
@@ -55,6 +70,12 @@ const taskViewSchema = z.object({
   round: z.number().int().positive().optional(),
   /** Whether the task opens a human gate. */
   human: z.boolean().optional(),
+  /** Whether the task is a check node: it judges rather than produces. */
+  check: z.boolean().optional(),
+  /** Automatic returns this check node has made. */
+  returns: z.number().int().nonnegative().optional(),
+  /** The latest result of each check the node declared, by declaration index. */
+  verdicts: z.array(checkVerdictSchema).optional(),
   /** Who is accountable for this task, as the template declared it. */
   owner: z.string().optional(),
   /** Instance path the task was spliced under; absent for the root template's own tasks. */
@@ -145,6 +166,9 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
   const owner = data.owner ?? previous?.owner
   const title = data.title ?? previous?.title
   const instance = data.instance ?? previous?.instance
+  const check = data.check ?? previous?.check
+  const returns = data.returns ?? previous?.returns
+  const verdicts = previous?.verdicts
   const attempts = data.attempt ?? previous?.attempts
   const failure = data.failure ?? previous?.failure
   // A later attempt reopens a task an earlier one settled, so the failure it
@@ -169,6 +193,9 @@ function foldTask(tasks: ProjectedTask[], data: z.infer<typeof taskRecordSchema>
     ...data.human === undefined ? {} : { human: data.human },
     ...owner === undefined ? {} : { owner },
     ...instance === undefined ? {} : { instance },
+    ...check === undefined ? {} : { check },
+    ...returns === undefined ? {} : { returns },
+    ...verdicts === undefined ? {} : { verdicts },
   }
   if (data.status === 'in_progress' && previousStartedAt === undefined) next.startedAt = time
   if (TERMINAL.has(data.status)) next.endedAt = time
@@ -264,6 +291,36 @@ export function foldRecord(state: PipelineState, type: string, data: unknown, ti
     return {
       ...state,
       runs: state.runs.map((item, position) => position === index ? next : item),
+    }
+  }
+  if (type === 'plugin:dsh-pipeline/check') {
+    const { data: record } = checkRecordSchema.safeParse(data)
+    if (record === undefined) return state
+    const index = state.runs.findIndex(run => run.runId === record.runId)
+    const run = state.runs[index]
+    if (run === undefined) return state
+    const verdict = {
+      index: record.index,
+      kind: record.kind,
+      pass: record.pass,
+      ...record.cause === undefined ? {} : { cause: record.cause },
+      ...record.target === undefined ? {} : { target: record.target },
+      ...record.reason === undefined ? {} : { reason: record.reason },
+      ...record.evidence === undefined ? {} : { evidence: record.evidence },
+      ...record.exitCode === undefined ? {} : { exitCode: record.exitCode },
+      ...record.stderrTail === undefined ? {} : { stderrTail: record.stderrTail },
+      ...record.mechanical === undefined ? {} : { mechanical: record.mechanical },
+      round: record.round,
+    }
+    const tasks = run.tasks.map(task => {
+      if (task.id !== record.taskId) return task
+      const verdicts = [...(task.verdicts ?? []).filter(item => item.index !== record.index), verdict]
+        .sort((left, right) => left.index - right.index)
+      return { ...task, verdicts }
+    })
+    return {
+      ...state,
+      runs: state.runs.map((item, position) => position === index ? { ...run, tasks } : item),
     }
   }
   if (type === 'plugin:dsh-pipeline/gate') {

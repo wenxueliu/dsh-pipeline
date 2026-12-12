@@ -225,6 +225,33 @@ function expandScope(
       }
     }
   })
+  // Third pass: a check's declared targets are local task ids, so they need the
+  // same qualification as its edges. A cause that names an unknown task is left
+  // alone: the run's ancestry check refuses it as a mechanical failure rather
+  // than silently routing work to a node that does not exist.
+  version.tasks.forEach(task => {
+    if (task.checks === undefined || task.subPipeline !== undefined) return
+    const id = qualified(task.id)
+    const expanded = walk.tasks.find(item => item.definition.id === id)
+    if (expanded === undefined) return
+    expanded.definition.checks = task.checks.map(check => {
+      if (check.kind === 'script') {
+        return {
+          ...check,
+          onFail: {
+            ...check.onFail,
+            target: scope.exits.get(check.onFail.target)?.[0] ?? qualified(check.onFail.target),
+          },
+        }
+      }
+      return {
+        ...check,
+        causes: check.causes.map(cause => cause.target === null
+          ? cause
+          : { ...cause, target: scope.exits.get(cause.target)?.[0] ?? qualified(cause.target) }),
+      }
+    })
+  })
   return scope
 }
 

@@ -44,6 +44,8 @@ export interface DagGraphTask {
   round?: number | undefined
   /** Who is accountable for this node, as the template declared it. */
   owner?: string | undefined
+  /** Whether this node judges its inputs instead of producing an artifact. */
+  check?: boolean | undefined
 }
 
 /** One spliced template version's nodes, drawn as a dashed frame behind them. */
@@ -396,6 +398,13 @@ export function DagGraph({ tasks, t, groups, onSelect, selected, exportName, not
                           {fill(t('task.round'), { n: roundOf(task) ?? 1 })}
                         </text>
                       )}
+                    {task.check === true
+                      ? (
+                        <text x={NODE_WIDTH - 8} y={76} textAnchor="end" className="dsh-pipeline-dagCheck">
+                          {t('dag.check')}
+                        </text>
+                      )
+                      : null}
                   </g>
                 )
               })}

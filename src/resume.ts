@@ -25,6 +25,8 @@ export interface ResumedTaskInput {
   readonly status: 'pending' | 'in_progress' | 'awaiting_human' | 'done' | 'failed' | 'skipped'
   /** The output it published, when it finished. */
   readonly output?: string | undefined
+  /** Automatic returns its check node had made, so a new run inherits the budget. */
+  readonly returns?: number | undefined
 }
 
 /** The predecessor, as resume reads it. */
@@ -49,7 +51,7 @@ export type ResumeRefusal =
 /** A planned task: adopt the predecessor's output, or run it. */
 export type ResumeTask =
   | { readonly id: string; readonly adopt: true; readonly output: string }
-  | { readonly id: string; readonly adopt: false }
+  | { readonly id: string; readonly adopt: false; readonly returns?: number | undefined }
 
 /** A resume plan: the adopted outputs and the tasks to dispatch. */
 export interface ResumePlan {
@@ -136,7 +138,15 @@ export function planResume(
       source,
       tasks: template.map(task => {
         const output = done.get(task.id)
-        return output === undefined ? { id: task.id, adopt: false } : { id: task.id, adopt: true, output }
+        if (output !== undefined) return { id: task.id, adopt: true, output }
+        // The new run continues the same check node, so its remaining return
+        // budget must come across; otherwise a resume would reset the loop guard.
+        const predecessor = source.tasks.find(item => item.id === task.id)
+        return {
+          id: task.id,
+          adopt: false,
+          ...predecessor?.returns === undefined ? {} : { returns: predecessor.returns },
+        }
       }),
     },
   }

@@ -51,6 +51,28 @@ describe('expandVersion', () => {
     expect(result.snapshot).toBeUndefined()
   })
 
+  it('qualifies a check node\'s declared targets with the instance path', () => {
+    const verification = template('verify-template', [
+      task('draft'),
+      {
+        id: 'verify',
+        depends_on: ['draft'],
+        checks: [{ kind: 'model', rubric: 'judge', causes: [{ id: 'gap', when: 'wrong', target: 'draft' }] }],
+      },
+    ])
+    const root = template('article', [
+      task('research'),
+      { id: 'check', subPipeline: { templateId: 'verify-template' }, depends_on: ['research'] },
+    ])
+    const result = expand(root, [root, verification])
+    expect(result.ok).toBe(true)
+    const verify = definitionOf(result, 'check.verify')
+    const first = verify.checks?.[0]
+    expect(first?.kind).toBe('model')
+    if (first?.kind !== 'model') return
+    expect(first.causes[0]?.target).toBe('check.draft')
+  })
+
   it('splices a referenced version in under qualified ids and rewires the edges', () => {
     const check = template('fact-check', [task('extract'), task('verify', { depends_on: ['extract'] })])
     const root = template('article', [

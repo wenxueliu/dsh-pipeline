@@ -20,6 +20,9 @@ import type { GateDecision, OpenGate } from './run.ts'
 /** Option that releases the gated task. */
 export const GATE_APPROVE_LABEL = 'Approve and continue'
 
+/** Option that accepts work a check rejected, at an escalation gate. */
+export const GATE_ACCEPT_LABEL = 'Accept the rejected work'
+
 /** Question id for the decision itself. */
 const DECISION_ID = 'pipeline-gate-decision'
 /** Question id for the reason, which only a send-back needs. */
@@ -67,17 +70,23 @@ export async function askGateDecision(
       description: `Rerun \`${id}\` and everything downstream of it, then come back to this gate.`,
     }))
   const round = request.gate.round > 1 ? ` (round ${String(request.gate.round)})` : ''
+  const escalated = request.gate.escalated === true
+  const approveLabel = escalated ? GATE_ACCEPT_LABEL : GATE_APPROVE_LABEL
   const answer = await questions.ask({
     questions: [
       {
         id: DECISION_ID,
         header: 'Pipeline gate',
-        question: `Task “${labelOf(request.gate.taskId)}” is done${round} and the run is waiting for you. Continue, or send the work back?`,
+        question: escalated
+          ? `The checks on “${labelOf(request.gate.taskId)}” rejected this work and the automatic return budget is spent. Accept it as it stands, or send it back?`
+          : `Task “${labelOf(request.gate.taskId)}” is done${round} and the run is waiting for you. Continue, or send the work back?`,
         detail: renderGateDetail(request.gate, request.titles),
         options: [
           {
-            label: GATE_APPROVE_LABEL,
-            description: 'Release the tasks after this one; the run continues.',
+            label: approveLabel,
+            description: escalated
+              ? 'Accept the rejected work and release the tasks after this one.'
+              : 'Release the tasks after this one; the run continues.',
           },
           ...sendBackOptions,
         ],
@@ -102,7 +111,7 @@ export async function askGateDecision(
   if (decision === undefined) return undefined
   // An explicit approval is one exact label; a typed answer that bypasses the
   // options is not an approval, whatever it says.
-  if (decision.selected.length === 1 && decision.selected[0] === GATE_APPROVE_LABEL && decision.custom === undefined) {
+  if (decision.selected.length === 1 && decision.selected[0] === approveLabel && decision.custom === undefined) {
     return { action: 'approve' }
   }
   const chosen = decision.selected[0]
@@ -126,7 +135,9 @@ export async function askGateDecision(
  */
 function renderGateDetail(gate: OpenGate, titles: ReadonlyMap<string, string>): string {
   const title = titles.get(gate.taskId) ?? gate.taskId
-  const lines = [`# ${title}`, `\`${gate.taskId}\` finished${gate.round > 1 ? ` round ${String(gate.round)}` : ''} and its dependents have not started.`]
+  const lines = gate.escalated === true
+    ? [`# ${title}`, `\`${gate.taskId}\` was rejected by its checks and the automatic return budget is spent. Its dependents have not started.`]
+    : [`# ${title}`, `\`${gate.taskId}\` finished${gate.round > 1 ? ` round ${String(gate.round)}` : ''} and its dependents have not started.`]
   // Named before the output: "whose work am I approving" is the first question a
   // reviewer asks, and an unowned node says so rather than staying silent.
   lines.push('', gate.owner === undefined ? '**Owner.** not declared' : `**Owner.** ${gate.owner}`)

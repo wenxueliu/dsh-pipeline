@@ -14,7 +14,7 @@
 
 import type { Translate } from './contract.ts'
 import { fill } from './locales.ts'
-import type { IndexedRunView, IndexedTaskView, TemplateVersionView, TaskConfigView } from './wire.ts'
+import type { CheckView, IndexedRunView, IndexedTaskView, TemplateVersionView, TaskConfigView } from './wire.ts'
 import { gatesOf } from './wire.ts'
 import { attemptLabel, elapsed, failureLabel, runStatusLabel } from './ui.tsx'
 
@@ -135,6 +135,20 @@ export function TaskView({
             <dd className="dsh-pipeline-mono">{fill(t('task.round'), { n: task.round ?? 1 })}</dd>
           </div>
         ) : null}
+        {task.check === true ? (
+          <>
+            <div>
+              <dt>{t('task.check')}</dt>
+              <dd>{t('task.checkHint')}</dd>
+            </div>
+            <div>
+              <dt>{t('task.checkReturns')}</dt>
+              <dd className="dsh-pipeline-mono">
+                {fill(t('task.checkReturnsValue'), { n: task.returns ?? 0, max: instruction?.maxReturns ?? 2 })}
+              </dd>
+            </div>
+          </>
+        ) : null}
         {(task.attempts ?? 1) > 1 || task.restored === true ? (
           <div>
             <dt>{t('task.attempts')}</dt>
@@ -175,7 +189,7 @@ export function TaskView({
       {task.status === 'awaiting_human'
         ? (
           <p className="dsh-pipeline-gate">
-            <span>⏸ {t('task.gateOpen')}</span>
+            <span>⏸ {task.check === true ? t('task.checkEscalated') : t('task.gateOpen')}</span>
             {gateTargets.length === 0
               ? null
               : <span className="dsh-pipeline-gateTargets">{t('task.gateTargets')}: {gateTargets.join(' · ')}</span>}
@@ -213,15 +227,59 @@ export function TaskView({
         </header>
         {instruction === undefined
           ? <p className="dsh-pipeline-pageNote">{t('task.noInstruction')}</p>
-          : (
-            <>
-              <pre className="dsh-pipeline-pre">{instruction.do ?? ''}</pre>
-              {instruction.output === undefined
-                ? null
-                : <p className="dsh-pipeline-dagAsideMeta">{t('task.expectedOutput')}: {instruction.output}</p>}
-            </>
-          )}
+          : instruction.checks !== undefined
+            ? <CheckDefinition checks={instruction.checks} t={t} />
+            : (
+              <>
+                <pre className="dsh-pipeline-pre">{instruction.do ?? ''}</pre>
+                {instruction.output === undefined
+                  ? null
+                  : <p className="dsh-pipeline-dagAsideMeta">{t('task.expectedOutput')}: {instruction.output}</p>}
+              </>
+            )}
       </section>
+
+      {task.verdicts === undefined || task.verdicts.length === 0 ? null : (
+        <section className="dsh-pipeline-section">
+          <header className="dsh-pipeline-sectionHead">
+            <h2 className="dsh-pipeline-sectionTitle">{t('task.checkResults')}</h2>
+            <p className="dsh-pipeline-sectionHint">{t('task.checkResultsHint')}</p>
+          </header>
+          <ul className="dsh-pipeline-checks">
+            {task.verdicts.map(verdict => (
+              <li key={verdict.index} className="dsh-pipeline-check" data-pass={verdict.pass ? 'true' : 'false'}>
+                <div className="dsh-pipeline-checkHead">
+                  <span className="dsh-pipeline-tag">#{verdict.index} {verdict.kind}</span>
+                  <span className="dsh-pipeline-status" data-status={verdict.pass ? 'done' : 'failed'}>
+                    {verdict.pass
+                      ? t('task.checkPassed')
+                      : verdict.mechanical === undefined ? t('task.checkRejected') : t('task.checkNoVerdict')}
+                  </span>
+                  {verdict.cause === undefined ? null : <span className="dsh-pipeline-tag">{t('task.checkCause')}: {verdict.cause}</span>}
+                  {verdict.target === null || verdict.target === undefined
+                    ? null
+                    : <span className="dsh-pipeline-tag">{t('task.checkTarget')}: {verdict.target}</span>}
+                </div>
+                {verdict.reason === undefined ? null : <p className="dsh-pipeline-checkReason">{verdict.reason}</p>}
+                {verdict.evidence === undefined
+                  ? null
+                  : (
+                    <p className="dsh-pipeline-pageNote">
+                      {fill(t('task.checkEvidence'), { task: verdict.evidence.task })}: “{verdict.evidence.quote}”
+                    </p>
+                  )}
+                {verdict.exitCode === undefined
+                  ? null
+                  : <p className="dsh-pipeline-mono">{fill(t('task.checkExit'), { code: verdict.exitCode })}</p>}
+                {verdict.stderrTail === undefined ? null : <pre className="dsh-pipeline-pre">{verdict.stderrTail}</pre>}
+                {verdict.mechanical === undefined
+                  ? null
+                  : <p className="dsh-pipeline-pageNote">{verdict.mechanical}</p>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section className="dsh-pipeline-section">
         <header className="dsh-pipeline-sectionHead">
@@ -354,4 +412,36 @@ function when(value: number, locale: string | undefined): string {
   } catch {
     return new Date(value).toISOString()
   }
+}
+
+/**
+ * Render a check node's declaration: what it verifies and where a failure goes.
+ * @param props - the checks and the translator.
+ * @returns the declaration list.
+ */
+function CheckDefinition({ checks, t }: { checks: readonly CheckView[]; t: Translate }) {
+  return (
+    <div className="dsh-pipeline-checks">
+      <p className="dsh-pipeline-pageNote">{t('task.checkNoInstruction')}</p>
+      {checks.map((check, index) => (
+        <section key={index} className="dsh-pipeline-check">
+          <div className="dsh-pipeline-checkHead">
+            <span className="dsh-pipeline-tag">{check.kind}</span>
+            <span className="dsh-pipeline-mono">{check.kind === 'script' ? check.run : check.rubric}</span>
+          </div>
+          {check.kind === 'script'
+            ? <p className="dsh-pipeline-dagAsideMeta">{t('task.checkTarget')}: {check.onFail.target}</p>
+            : (
+              <ul className="dsh-pipeline-checkCauses">
+                {check.causes.map(cause => (
+                  <li key={cause.id} className="dsh-pipeline-mono">
+                    {cause.id}: {cause.when} → {cause.target ?? t('task.checkTargetPerson')}
+                  </li>
+                ))}
+              </ul>
+            )}
+        </section>
+      ))}
+    </div>
+  )
 }

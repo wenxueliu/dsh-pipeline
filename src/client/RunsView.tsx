@@ -538,6 +538,9 @@ function RunDetailView({ t, locale, runId, onBack, openSession, openTemplate, op
                     {task.human === true
                       ? <span className="dsh-pipeline-tag" title={t('task.gateOpen')}>{t('task.gate')}</span>
                       : null}
+                    {task.check === true
+                      ? <span className="dsh-pipeline-tag" title={t('task.checkHint')}>{t('task.check')}</span>
+                      : null}
                     {task.restored === true
                       ? <span className="dsh-pipeline-tag" data-restored="true" title={t('task.restoredHint')}>{t('task.restored')}</span>
                       : null}
@@ -676,6 +679,7 @@ export function runGraph(run: IndexedRunView, t: Translate): DagGraphTask[] {
       instruction: task.title,
       ...task.round === undefined ? {} : { round: task.round },
       ...task.owner === undefined ? {} : { owner: task.owner },
+      ...task.check === true ? { check: true } : {},
     }
   })
 }

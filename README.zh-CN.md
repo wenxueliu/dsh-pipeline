@@ -164,6 +164,7 @@ run 启动时，被引用版本的任务会拼进同一张图，id 加实例前�
 
 - 每个任务都在**独立的新会话**里跑，所以任务的 `do` 要写成完整、自包含的指令——子会话看不到你与主智能体的对话历史，只能看到任务 prompt 里的 `do`、`params` 和上游任务的输出。
 - 任务之间靠 `depends_on` 串起来；依赖失败时，它的所有下游会被自动跳过，整个 run 记为 `failed`——若该任务带 `retry` 策略，则要等尝试次数用尽才跳。带未完成任务停下的 run 可以**恢复**成一个继承已完成任务的新 run。
+- 节点也可以声明 `checks`，变成**校验节点**：一组模型或脚本校验并行判定它读到的产物，通过才放行下游，不通过就按声明的原因退回某个上游节点。它是可选的，按需添加，不要求每个节点都配。
 - provider 相关的报错（`PIPELINE_PROVIDER_UNAVAILABLE`、`PIPELINE_CAPABILITY_UNAVAILABLE`）现在**创建时**就会报——`preview` 列出来、`create` 直接拒绝，所以一条永远跑不起来的模板进不了目录。run 启动前还会再查一次，因为 registry 之后可能变，见下一节。
 
 ## 配置
@@ -299,6 +300,32 @@ pipeline_run { "action": "rework", "run_id": "run-abc123", "task_id": "implement
 门不占并发槽、不发模型请求、不消耗尝试次数，所以等多久都不花钱；它也能跨重启存活：启动修复不会动停在门上的 run，下一次决定会用运行自己记录的状态在同一个 run id 下重建调度器，已完成的任务原样回放、不重跑。停在门上的 run 不能 resume——它并没有停下。
 
 卡片没能显示时——没有 `userQuestions` 服务、调用方不是 live root agent、面板被关掉——门保持**开着**。任何情况下都不会默认放行。
+
+### 校验节点：可选的自动评审，也能把工作退回
+
+校验节点不生产产物，它评判别人生产的产物。它把「这次产出对不对」交给一组**并行**的校验器，而不是等人。设计记录见 [ADR 0009](docs/adr/0009-a-check-node-runs-its-checks-in-parallel.md)。
+
+```json
+{ "id": "verify-implementation", "depends_on": ["implementation"],
+  "checks": [
+    { "kind": "script", "run": "pnpm test",
+      "on_fail": { "target": "implementation", "reason": "the test suite fails" } },
+    { "kind": "model", "agent": "anthropic", "model": "claude-…",
+      "rubric": "Judge whether the implementation is complete.",
+      "causes": [
+        { "id": "implementation-bug", "when": "the code itself is wrong", "target": "implementation" },
+        { "id": "design-gap", "when": "the design omitted what the code needed", "target": "architecture" } ] } ],
+  "max_returns": 2 }
+```
+
+- **`model` 校验**在新子会话里跑，只看 rubric、cause 清单、被检产物和上一轮结论。它只负责把失败**分类**到一个已声明的 `cause`，不点名要退回哪个节点——路由是模板作者写的。
+- **`script` 校验**通过宿主的 shell 执行器跑命令：退出码 0 通过，非 0 失败。脚本起不来、超时、被沙箱拒绝是**机械失败**，不是否决，因为那不是对产物的证据。
+- 一组校验共享一个门：全部通过才释放下游；任一失败就按 target 退回，目标及其下游（**包括校验节点自己**）进入新一轮，重跑必须重新通过中间的每一道校验。
+- 多个校验同时失败只做一次回退，退到拓扑序最靠前的目标，所有失败证据一起写进 `input.rework`。
+- `max_returns`（默认 2，宿主封顶）用尽、同一失败签名在重跑后原样重复、或某个失败无法归因（`target` 省略），运行停成**人工门**：人可以接受现状，也可以继续退回，人的决定不消耗自动预算。
+- **verdict 不进下游上下文。** 下游的数据只来自 `depends_on` 里的生产者；依赖一个校验节点只买排序。因此校验节点不能依赖另一个校验节点——没有产物可看。一个阶段用一个节点装多个校验，还是拆成多个节点，由编排者决定；两种情况下校验都并行执行。
+
+校验是**可选的、问题驱动**的：没有「每个节点必须配 check」这条规则，一个校验只有在某个节点反复出问题、或者错误产物要到很晚才暴露时才值得加。模型校验可以与被检节点同模型——独立性来自全新会话和缺失的上下文，不是模型 id。`script` 校验需要宿主显式开启（`allowScriptChecks`，默认关闭），关闭时预览就拒绝含脚本校验的模板。
 
 ## 工具
 
@@ -436,11 +463,12 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 | **任务级详情页（attempt / 事件 / 产物）** | ✅ | ❌ 每个 run 只有一张 DAG + 一张表 |
 | 重试 / Attempt | ✅ Watchdog | ✅ 可选的 `retry`（任务级或 `defaults` 共享）；每次尝试都是全新子会话；受宿主上限约束 |
 | 失败分类信封 | ✅ 六类 taxonomy | ⚠️ 只声明宿主能观测的四类：`HARD`、`SILENT`、`CASCADE`、`LOOP`（`PARTIAL` / `CONTRADICTION` / `CONTEXT` 这里没有可观测依据） |
-| 恢复策略（PRIMARY/NARROWED/DEGRADED/HUMAN） | ✅ | ⚠️ 只实现了 `HUMAN` 这一支：`human: true` 的节点会停住运行，等人通过或把工作退回；没有自动降级/换路 |
+| 恢复策略（PRIMARY/NARROWED/DEGRADED/HUMAN） | ✅ | ⚠️ 有 `HUMAN`（人工门）和校验节点的**自动退回**；没有按剩余预算/降级换路 |
+| **校验节点（模型 / 脚本）** | ✅ evaluator service | ✅ 一组 `checks` 并行判定，通过才放行，失败按声明的原因退回；预算用尽转人工 |
 | 预算与熔断 | ✅ tokens/cost/tool calls/wall clock | ❌ 只有单任务超时 |
 | 检查点 / 断点续跑 | ✅ 版本化 checkpoint | ⚠️ `pipeline_run` 的 `resume` 以“新 run 继承已完成任务”的方式续跑终态 run；进程重启本身仍只是 `interrupted`，要有人显式恢复 |
 | 暂停 / 恢复 | ✅ control API | ⚠️ 模板声明的人工门可以无限期停住运行（不占槽、不算超时、能跨重启）；没有临时暂停，其余情况只有 abort |
-| Evaluator / 评审循环 | ✅ | ⚠️ 人工门 + 退回就是一个评审循环，评审者是人；没有任何自动打分 |
+| Evaluator / 评审循环 | ✅ | ⚠️ 人工门与校验节点都支持退回；校验器是模板声明的，不是独立评审服务 |
 | 完成契约 / 产物校验 | ✅ required_artifacts/gates | ⚠️ `output` 仅是提示，不校验；人工门本身也不校验，它只要求人做决定 |
 | 幂等 / 补偿任务 | ✅ side-effects ledger | ❌ |
 | ChangeSet / 增量失效 | ✅ | ❌ |
@@ -448,7 +476,7 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 | Workspace 隔离 | ✅ worktree / controlled copy | ❌ 用调用方 cwd |
 | fan-in / 汇聚模式 | ⚠️ 有限 | ⚠️ 仅由引用展开的多出口产生；没有 fan-in 模式 |
 
-一句话：**当前是带可靠性内核的 DAG 执行器，还不是完整的编排控制平面。** 重试、恢复、失败分类三者共用同一套状态模型：任务拥有多次 attempt，每次 attempt 带一个分类信封，恢复时把已完成任务的输出继承进一个新 run。仍缺的是预算与熔断，以及协作层（提案 / 变更集 / 评审循环）。
+一句话：**当前是带可靠性内核的 DAG 执行器，还不是完整的编排控制平面。** 重试、恢复、失败分类、校验回退共用同一套状态模型：任务拥有多次 attempt，每次 attempt 带一个分类信封；校验节点在同一套轮次与退回语义上增加了自动判定；恢复时把已完成任务的输出继承进一个新 run。仍缺的是 token/成本预算与熔断，以及协作层（提案 / 变更集 / 评审循环）。
 
 ## 宿主目录
 
@@ -478,7 +506,7 @@ dsh-pipeline 是 harness_framework 的移植，但**只移植了调度内核，�
 
 ## 已知限制
 
-- 没有审批、输出校验、失败回滚、暂停/恢复、预算与熔断，也没有条件路由。重试是可选的且有界：模板不写 `retry` 时任务只尝试一次；用尽尝试次数的任务会跳过它的下游传递闭包。与 harness_framework 的完整差距见上面的能力对照。
+- 没有 token/成本预算与熔断、暂停/恢复，也没有条件路由。校验节点提供的是**声明式**的输出校验与自动回退，不是通用 evaluator：判定来自模板声明的 rubric 或命令，路由来自作者声明的 cause→target。重试是可选的且有界：模板不写 `retry` 时任务只尝试一次；用尽尝试次数的任务会跳过它的下游传递闭包。与 harness_framework 的完整差距见上面的能力对照。
 - 重试的每一次尝试都是**全新的子会话**，因此它无法接着上一次失败尝试做过的事情继续。需要“就地恢复”的节点必须拆成两个任务。
 - 模板引用**不接参数**：所有拼接实例共享本次 run 的 `params`。两次使用需要不同输入时，只能让它们依赖不同的上游任务，或拆成两次 run。引用本身也没有整段的 retry 或人工门——被引用的任务保留自己的。
 - 展开后的图是**静态**的：任务的指令可以按输入变化，但图本身不能按内容改变形状。

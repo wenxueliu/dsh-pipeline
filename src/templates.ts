@@ -19,6 +19,42 @@ export const retryPolicySchema = z.object({
   maxBackoffMs: z.number().int().min(0).max(600_000).optional(),
 }).strict()
 
+/** One declared failure cause on a model check. */
+export const checkCauseSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  /** What this cause means, in the checker's words. */
+  when: z.string().trim().min(1).max(500),
+  /** Where the work goes back to, or null when a person must decide. */
+  target: z.string().trim().min(1).max(80).nullable(),
+}).strict()
+
+/** One verifier that judges artifacts in its own fresh child Session. */
+export const modelCheckSchema = z.object({
+  kind: z.literal('model'),
+  rubric: z.string().trim().min(1).max(4000),
+  causes: z.array(checkCauseSchema).min(1).max(12),
+  agent: z.string().trim().min(1).max(80).optional(),
+  model: z.string().trim().min(1).max(120).optional(),
+  reasoningEffort: z.string().trim().min(1).max(40).optional(),
+  maxTokens: z.number().int().positive().max(1_000_000).optional(),
+  agentPreset: z.string().trim().min(1).max(80).optional(),
+}).strict()
+
+/** One verifier that runs a command and judges by its exit status. */
+export const scriptCheckSchema = z.object({
+  kind: z.literal('script'),
+  run: z.string().trim().min(1).max(4000),
+  workdir: z.string().trim().min(1).max(400).optional(),
+  timeoutMs: z.number().int().positive().max(600_000).optional(),
+  onFail: z.object({
+    target: z.string().trim().min(1).max(80),
+    reason: z.string().trim().min(1).max(2000).optional(),
+  }).strict(),
+}).strict()
+
+/** One verifier inside a check node. */
+export const checkSchema = z.discriminatedUnion('kind', [modelCheckSchema, scriptCheckSchema])
+
 /** One template reference: a task that splices another version into the graph. */
 export const subPipelineSchema = z.object({
   templateId: z.string().trim().min(1).max(80),
@@ -47,6 +83,10 @@ export const taskDefinitionSchema = z.object({
   owner: z.string().trim().min(1).max(30).optional(),
   /** Opens a human gate: the run stops here until a person approves or sends work back. */
   human: z.boolean().optional(),
+  /** Verifiers this node runs in parallel instead of executing a `do`. */
+  checks: z.array(checkSchema).min(1).max(5).optional(),
+  /** How many times this check node may return work automatically. */
+  maxReturns: z.number().int().min(0).max(5).optional(),
 }).strict()
 
 /**
@@ -99,12 +139,12 @@ export type TemplateVersion = z.infer<typeof templateVersionSchema>
 export const templatesDomain = defineDomain({
   name: 'dsh_pipeline_templates',
   // 7: a task may reference another template version instead of carrying a `do`.
-  version: 7,
+  version: 8,
   // v1 rows lack `defaults` and the new task fields; v1/v2 lack the lifecycle
   // fields, v3 the retry policy, v4 the human gate, v5 the task owner, v6 the
-  // sub-pipeline reference. All of them are optional, so older rows stay
-  // readable unchanged.
-  compatibleVersions: [1, 2, 3, 4, 5, 6],
+  // sub-pipeline reference, v7 the check node. All of them are optional, so
+  // older rows stay readable unchanged.
+  compatibleVersions: [1, 2, 3, 4, 5, 6, 7],
   tables: { templates: domainTable<string, TemplateRecord>(templateRecordSchema) },
 })
 
@@ -164,10 +204,12 @@ export function validateTemplate(tasks: readonly TaskDefinition[]): string[] {
   tasks.forEach((task, index) => {
     const hasDo = task.do !== undefined && task.do.trim() !== ''
     const hasReference = task.subPipeline !== undefined
-    if (hasDo && hasReference) {
-      violations.push(`tasks[${String(index)}]: declare either \`do\` or \`subPipeline\`, not both`)
-    } else if (!hasDo && !hasReference) {
-      violations.push(`tasks[${String(index)}]: needs a \`do\` instruction or a \`subPipeline\` reference`)
+    const hasChecks = task.checks !== undefined && task.checks.length > 0
+    const declared = [hasDo, hasReference, hasChecks].filter(Boolean).length
+    if (declared > 1) {
+      violations.push(`tasks[${String(index)}]: declare only one of \`do\`, \`subPipeline\`, or \`checks\``)
+    } else if (declared === 0) {
+      violations.push(`tasks[${String(index)}]: needs a \`do\` instruction, a \`subPipeline\` reference, or \`checks\``)
     }
     // A reference has no node of its own in the executed graph, so settings that
     // describe how a child Session runs have nowhere to land. Rejecting them is
@@ -178,6 +220,45 @@ export function validateTemplate(tasks: readonly TaskDefinition[]): string[] {
         violations.push(`tasks[${String(index)}].${field}: a sub-pipeline reference cannot set \`${field}\`; declare it on the referenced template's tasks`)
       }
     }
+    if (!hasChecks && task.maxReturns !== undefined) {
+      violations.push(`tasks[${String(index)}].maxReturns: only a check node can return work; declare \`checks\``)
+    }
+    if (hasChecks) {
+      const dependencies = task.depends_on ?? []
+      for (const field of ['human', 'output'] as const) {
+        if (task[field] === undefined) continue
+        violations.push(`tasks[${String(index)}].${field}: a check node cannot set \`${field}\`; it holds a gate already and its verdict is its output`)
+      }
+      // A check node is a container for verifiers, not a child Session of its
+      // own: runtime fields on it have nowhere to land and would be ignored.
+      for (const field of ['agent', 'model', 'reasoningEffort', 'maxTokens', 'agentPreset'] as const) {
+        if (task[field] === undefined) continue
+        violations.push(`tasks[${String(index)}].${field}: a check node starts no child Session of its own; declare \`${field}\` on a model check inside \`checks\``)
+      }
+      if (dependencies.length === 0) {
+        violations.push(`tasks[${String(index)}]: a check node needs \`depends_on\`: it judges the artifacts it reads`)
+      }
+      task.checks?.forEach((check, checkIndex) => {
+        const where = `tasks[${String(index)}].checks[${String(checkIndex)}]`
+        if (check.kind === 'script') {
+          if (!dependencies.includes(check.onFail.target)) {
+            violations.push(`${where}.onFail.target: "${check.onFail.target}" is not one of this check's dependencies; the target must be an artifact it can return work to`)
+          }
+          return
+        }
+        const seenCauses = new Set<string>()
+        check.causes.forEach((cause, causeIndex) => {
+          const causeWhere = `${where}.causes[${String(causeIndex)}]`
+          if (seenCauses.has(cause.id)) {
+            violations.push(`${causeWhere}.id: duplicate cause id "${cause.id}"`)
+          }
+          seenCauses.add(cause.id)
+          if (cause.target !== null && !dependencies.includes(cause.target)) {
+            violations.push(`${causeWhere}.target: "${cause.target}" is not one of this check's dependencies; a cause can only return work to an artifact the check reads`)
+          }
+        })
+      })
+    }
     for (const [edge, dependency] of (task.depends_on ?? []).entries()) {
       const where = `tasks[${String(index)}].depends_on[${String(edge)}]`
       if (dependency === task.id) {
@@ -187,6 +268,10 @@ export function validateTemplate(tasks: readonly TaskDefinition[]): string[] {
       if (!byId.has(dependency)) {
         const hint = closestId(dependency, byId.keys())
         violations.push(`${where}: unknown task "${dependency}"${hint === undefined ? '' : ` (did you mean "${hint}"?)`}`)
+        continue
+      }
+      if (hasChecks && byId.get(dependency)?.checks !== undefined) {
+        violations.push(`${where}: check node "${task.id}" cannot depend on another check node "${dependency}"; a check publishes no artifact`)
       }
     }
   })

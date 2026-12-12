@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest'
 import { declinedError, reviewDraft } from '../src/confirm.ts'
 import { PipelineError } from '../src/errors.ts'
-import { gateWarning, outputWarning, parallelWarning, renderDraftMarkdown } from '../src/preview.ts'
+import { checkWarning, gateWarning, outputWarning, parallelWarning, renderDraftMarkdown } from '../src/preview.ts'
 import type { TemplateDraft } from '../src/preview.ts'
 
 const draft = (overrides: Partial<TemplateDraft> = {}): TemplateDraft => ({
@@ -202,6 +202,25 @@ describe('renderDraftMarkdown', () => {
     expect(renderDraftMarkdown(draft(), { version: 1 })).not.toContain('**Human gates.**')
   })
 
+  it('describes a check node on the card', () => {
+    const markdown = renderDraftMarkdown({
+      name: 'checked',
+      tasks: [
+        { id: 'design', do: 'write a design' },
+        {
+          id: 'verify',
+          depends_on: ['design'],
+          maxReturns: 2,
+          checks: [{ kind: 'model', rubric: 'judge it', causes: [{ id: 'gap', when: 'wrong', target: 'design' }] }],
+        },
+      ],
+    }, { version: 1 })
+    expect(markdown).toContain('**Checks.**')
+    expect(markdown).toContain('check ×1')
+    expect(markdown).toContain('at most 2 automatic returns')
+    expect(markdown).toContain('The verdicts are never given to downstream tasks.')
+  })
+
   it('lists the warnings it is given', () => {
     const markdown = renderDraftMarkdown(draft(), { version: 1 }, ['they all start at once'])
     expect(markdown).toContain('**Before you approve:**')
@@ -243,5 +262,29 @@ describe('draft warnings', () => {
 
   it('says nothing about a graph with no gate', () => {
     expect(gateWarning([{ id: 'a', do: 'x' }, { id: 'b', do: 'y', depends_on: ['a'] }])).toBeUndefined()
+  })
+
+  it('notes a consumer that reads a checked producer without waiting for the check', () => {
+    expect(checkWarning([
+      { id: 'design', do: 'x' },
+      {
+        id: 'verify',
+        depends_on: ['design'],
+        checks: [{ kind: 'model', rubric: 'judge', causes: [{ id: 'gap', when: 'wrong', target: 'design' }] }],
+      },
+      { id: 'build', do: 'y', depends_on: ['design'] },
+    ]))?.toContain('`verify`')
+  })
+
+  it('stays quiet when the consumer waits for the check', () => {
+    expect(checkWarning([
+      { id: 'design', do: 'x' },
+      {
+        id: 'verify',
+        depends_on: ['design'],
+        checks: [{ kind: 'model', rubric: 'judge', causes: [{ id: 'gap', when: 'wrong', target: 'design' }] }],
+      },
+      { id: 'build', do: 'y', depends_on: ['design', 'verify'] },
+    ])).toBeUndefined()
   })
 })

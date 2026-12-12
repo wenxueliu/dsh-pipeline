@@ -50,6 +50,21 @@ export const indexedFailureSchema = z.object({
   causedBy: z.array(z.string().min(1)).optional(),
 }).strict()
 
+/** The latest result of one check, as the catalog carries it. */
+export const indexedVerdictSchema = z.object({
+  index: z.number().int().nonnegative(),
+  kind: z.enum(['model', 'script']),
+  pass: z.boolean(),
+  cause: z.string().optional(),
+  target: z.string().nullable().optional(),
+  reason: z.string().optional(),
+  evidence: z.object({ task: z.string(), quote: z.string() }).optional(),
+  exitCode: z.number().int().optional(),
+  stderrTail: z.string().optional(),
+  mechanical: z.string().optional(),
+  round: z.number().int().positive().optional(),
+}).strict()
+
 /** One task as the catalog carries it: identity, state, edges, and bounded text. */
 export const indexedTaskSchema = z.object({
   id: z.string().min(1),
@@ -90,6 +105,12 @@ export const indexedTaskSchema = z.object({
   owner: z.string().max(30).optional(),
   /** Instance path the task was spliced under; absent in rows written before v10. */
   instance: z.string().max(400).optional(),
+  /** Whether the task is a check node; absent in rows written before v11. */
+  check: z.boolean().optional(),
+  /** Automatic returns a check node has made; absent in rows written before v11. */
+  returns: z.number().int().nonnegative().optional(),
+  /** The latest result of each check; absent in rows written before v11. */
+  verdicts: z.array(indexedVerdictSchema).optional(),
 }).strict()
 
 /** One run as the catalog carries it. */
@@ -133,16 +154,19 @@ export const runIndexSchema = z.object({
 export type RunIndexRecord = z.infer<typeof runIndexSchema>
 /** One task inside an indexed run. */
 export type IndexedTask = z.infer<typeof indexedTaskSchema>
+/** The latest result of one check, as the catalog carries it. */
+export type IndexedVerdict = z.infer<typeof indexedVerdictSchema>
 
 /** The run catalog domain; separate from templates so neither needs a migration. */
 export const runsDomain = defineDomain({
   name: 'dsh_pipeline_runs',
-  version: 10,
+  version: 11,
   // v1 rows lack the graph fields, v2 the resolved config, v3 per-task timing,
   // v4 the container session, v5 the attempt and failure records, v6 the
-  // resolved retry policy, v7 the human gate fields, v8 the task owner, and v9
-  // the expanded-graph fields; the schema declares all of them optional.
-  compatibleVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  // resolved retry policy, v7 the human gate fields, v8 the task owner, v9 the
+  // expanded-graph fields, and v10 the check-node fields; the schema declares
+  // all of them optional.
+  compatibleVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
   tables: { runs: domainTable<string, RunIndexRecord>(runIndexSchema) },
 })
 
@@ -168,6 +192,8 @@ export interface IndexTaskChange {
   readonly restored?: boolean | undefined
   /** The rework round this change belongs to; absent reads as round 1. */
   readonly round?: number | undefined
+  /** Automatic returns this check node has made. */
+  readonly returns?: number | undefined
   /** Whether the task opens a human gate, published with its first transition. */
   readonly human?: boolean | undefined
   /** Who is accountable for the task, published with its first transition. */
@@ -238,6 +264,7 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
         ...change.human === undefined ? {} : { human: change.human },
         ...change.owner === undefined ? {} : { owner: change.owner },
         ...change.instance === undefined ? {} : { instance: change.instance },
+        ...change.returns === undefined ? {} : { returns: change.returns },
       }
       // `exactOptionalPropertyTypes` forbids writing `endedAt: undefined`, so a
       // cleared end is removed rather than blanked.
@@ -251,6 +278,33 @@ export function foldTaskChange(record: RunIndexRecord, change: IndexTaskChange):
       // show work that no longer counts as this task's result.
       if (reset && change.output === undefined) delete next.output
       return next
+    }),
+  }
+}
+
+/**
+ * Fold one check result into the catalog's per-task verdict list.
+ *
+ * The list is "the latest result of each check", not a history: the session log
+ * keeps every round, and the panel needs to say what the node last reported
+ * without replaying a run.
+ * @param record - the run row.
+ * @param taskId - the check node.
+ * @param verdict - the latest result for one check.
+ * @returns the row with that verdict replaced.
+ */
+export function foldCheckResult(
+  record: RunIndexRecord,
+  taskId: string,
+  verdict: IndexedVerdict,
+): RunIndexRecord {
+  return {
+    ...record,
+    tasks: record.tasks.map(task => {
+      if (task.id !== taskId) return task
+      const verdicts = [...(task.verdicts ?? []).filter(item => item.index !== verdict.index), verdict]
+        .sort((left, right) => left.index - right.index)
+      return { ...task, verdicts }
     }),
   }
 }

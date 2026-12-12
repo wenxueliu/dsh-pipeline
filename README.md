@@ -301,6 +301,32 @@ If no card could be shown — no `userQuestions` service, a caller that is not a
 
 Set these on the `pipeline` row in `cordis.yml`. Providers named in a template must be registered on the host, otherwise `startRun` fails with `PIPELINE_PROVIDER_UNAVAILABLE` before any task starts. `defaultProvider` names that registered Session provider: `spawn` is the plain new-Session backend, while ACP-backed providers launch an external agent (Codex, Claude Code) and exchange text. Naming `model` on a provider without model support fails with `PIPELINE_CAPABILITY_UNAVAILABLE`.
 
+### A check node judges its inputs, and can send work back
+
+A check node produces nothing; it judges what another node produced, through a group of **parallel** verifiers instead of a person. The design record is [ADR 0009](docs/adr/0009-a-check-node-runs-its-checks-in-parallel.md).
+
+```json
+{ "id": "verify-implementation", "depends_on": ["implementation"],
+  "checks": [
+    { "kind": "script", "run": "pnpm test",
+      "on_fail": { "target": "implementation", "reason": "the test suite fails" } },
+    { "kind": "model", "agent": "anthropic", "model": "claude-…",
+      "rubric": "Judge whether the implementation is complete.",
+      "causes": [
+        { "id": "implementation-bug", "when": "the code itself is wrong", "target": "implementation" },
+        { "id": "design-gap", "when": "the design omitted what the code needed", "target": "architecture" } ] } ],
+  "max_returns": 2 }
+```
+
+- A **`model` check** runs in its own fresh child Session and sees only the rubric, the declared causes, the artifacts under review, and the previous rounds. It only **classifies** a failure into a declared `cause`; the route is authored, never chosen by the model.
+- A **`script` check** runs a command through the host's shell executor: exit 0 passes, non-zero rejects. A command that cannot run (spawn failure, timeout, sandbox denial) is a **mechanical failure**, not a rejection — it is not evidence about the work.
+- The group shares one gate. All checks must pass before dependents start; any failure returns the work to the target its cause names, resetting that target and everything downstream — the check node included — into a new round, so a rerun must pass every check again.
+- Several failures produce one return, to the target earliest in the graph, with every failing check's evidence in `input.rework`.
+- When `max_returns` (default 2, host-capped) is spent, the same failure signature repeats after a rerun, or a failure cannot be attributed (no `target`), the run parks at a **human gate**: the person accepts the rejected work or sends it back, and their decision does not spend the automatic budget.
+- **The verdict is not data.** Downstream tasks read only the producers named in `depends_on`; depending on a check buys ordering, nothing else. A check node therefore cannot depend on another check node — there would be no artifact to inspect. Whether one stage gets a single check node with several checks or several check nodes is the author's choice; in either case the verifiers run in parallel.
+
+Checks are **optional and problem-driven**: nothing requires one on every node, and a check earns its cost only where a model has actually missed a node or where a wrong artifact would surface much later. A model check may use the same model as the node it judges — independence comes from the fresh Session and the absent context, not from the model id. `script` checks need the host's explicit opt-in (`allowScriptChecks`, off by default); a template with one is refused at preview when they are disabled.
+
 ## Tools
 
 `pipeline_template` — `preview` / `create` / `list` / `get` / `update` / `archive` / `unarchive`. **Authoring is two steps**: `preview` only validates and writes nothing, returning every `violation` at once (path-qualified, e.g. `tasks[2].depends_on[0]: unknown task "reserch" (did you mean "research"?)`), non-blocking `warnings`, and a rendered `markdown` summary; `create` re-validates the same arguments, then **blocks** until the user approves on a review card — choosing "Keep editing" returns their feedback to the model as an error. With no `userQuestions` service, or a caller that is not a live root agent, the create is refused rather than allowed. A create without `template_id` starts a new template; with `template_id` it appends a version and leaves earlier versions intact. Validation rejects empty task lists, duplicate ids, unknown or self dependencies, cycles, and any provider/preset combination this host cannot run.
@@ -439,19 +465,20 @@ dsh-pipeline is a port of harness_framework, but **only the scheduling core was 
 | **Task-scoped detail page (attempts, events, artifacts)** | ✅ | ❌ one DAG + one table per run |
 | Retry / Attempts | ✅ Watchdog | ✅ opt-in `retry` per task or on `defaults`; a fresh child Session per attempt; host ceiling |
 | Failure taxonomy | ✅ six kinds | ⚠️ four observable kinds: `HARD`, `SILENT`, `CASCADE`, `LOOP` (no `PARTIAL`/`CONTRADICTION`/`CONTEXT` — nothing here can observe them) |
-| Recovery policy (PRIMARY/NARROWED/DEGRADED/HUMAN) | ✅ | ⚠️ the `HUMAN` arm: a task with `human: true` holds the run until a person approves or sends the work back; no automatic narrowing/primary fallback |
+| Recovery policy (PRIMARY/NARROWED/DEGRADED/HUMAN) | ✅ | ⚠️ the `HUMAN` arm (a gate holds the run for a person) and a check node's automatic send-back; no budget-aware narrowing or fallback |
+| **Check nodes (model / script)** | ✅ evaluator service | ✅ a group of `checks` judges in parallel, releases only on a pass, and returns work to the cause's target; a spent budget escalates to a person |
 | Budgets and circuit breakers | ✅ tokens/cost/tool calls/wall clock | ❌ per-task timeout only |
 | Checkpoint / resume | ✅ versioned checkpoints | ⚠️ `pipeline_run` `resume` finishes a terminal run as a new run over its `done` tasks; a restart still leaves `interrupted` until someone resumes it |
 | Pause / resume | ✅ control API | ⚠️ a declared human gate parks the run indefinitely (no slot, no timeout, survives a restart); there is no ad-hoc pause, and abort is otherwise the only stop |
-| Evaluator / review loop | ✅ | ⚠️ a human gate plus send-back is a review loop with a person as the evaluator; nothing scores output automatically |
-| Completion contract / artifact checks | ✅ required_artifacts/gates | ⚠️ `output` is a hint, never verified; a gate verifies nothing either — it only requires a person's decision |
+| Evaluator / review loop | ✅ | ⚠️ both a human gate and a check node can send work back; the verifier is declared by the template, not a separate review service |
+| Completion contract / artifact checks | ✅ required_artifacts/gates | ⚠️ `output` is still a hint; a check's contract is a rubric plus a grounded quote (model) or an exit status (script), not a file schema |
 | Idempotency / compensation tasks | ✅ side-effects ledger | ❌ |
 | ChangeSet / incremental invalidation | ✅ | ❌ |
 | Dynamic task proposals | ✅ proposal protocol | ❌ |
 | Workspace isolation | ✅ worktree / controlled copy | ❌ uses the caller's cwd |
 | fan-in | ⚠️ limited | ⚠️ only as a consequence of a reference's several leaves; no fan-in modes |
 
-In one sentence: **a working DAG executor with the reliability core in place, not a full orchestration control plane.** Retry, resume, human gates, and a failure taxonomy now share one state model — a task owns attempts, each attempt owns a classified envelope, a resume adopts finished outputs into a new run, and a gate hands one node's output to a person who can approve it or send it back into a new round. What is still missing is budgets and circuit breakers, and the collaboration layer (proposals / change sets / automatic evaluation).
+In one sentence: **a working DAG executor with the reliability core in place, not a full orchestration control plane.** Retry, resume, human gates, the failure taxonomy, and check returns now share one state model — a task owns attempts, each attempt owns a classified envelope, a check node adds an automatic decision over the same rounds and send-backs, a resume adopts finished outputs into a new run, and a gate hands one node's output to a person. What is still missing is token/cost budgets and circuit breakers, and the collaboration layer (proposals / change sets).
 
 ## The host catalog
 
@@ -483,7 +510,7 @@ All three were found by measurement; keep them when changing this code:
 
 ## Known limitations
 
-- No approval, output validation, failure rollback, pause/resume, budgets, or conditional routing. Retry is opt-in and bounded: without an authored `retry` policy a task is tried once, and a task that uses up its attempts skips its transitive dependents. See the capability comparison above for the full gap against harness_framework.
+- No token/cost budgets or circuit breakers, no pause/resume, and no conditional routing. Check nodes provide **declared** output validation and automatic send-back, not a general evaluator: the judgement comes from a template's rubric or command, and the route comes from the authored cause→target. Retry is opt-in and bounded: without an authored `retry` policy a task is tried once, and a task that uses up its attempts skips its transitive dependents. See the capability comparison above for the full gap against harness_framework.
 - A retried attempt starts a **fresh child Session**, so it cannot build on what the failed attempt did. A node that must recover work in place has to be split into two tasks.
 - A template reference takes **no arguments of its own**: every spliced instance shares the run's `params`. Two uses that need different inputs must get them from different upstream tasks, or be separate runs. A reference also has no unit-level retry or gate — the referenced tasks keep their own.
 - The expanded graph is **static**: a task's instruction may adapt to its input, but the graph cannot take a different shape based on content.

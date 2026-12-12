@@ -44,6 +44,23 @@ export interface RunInstanceView {
   templateVersion: number
 }
 
+/** The latest result of one check, as a run records it. */
+export interface VerdictView {
+  index: number
+  kind: 'model' | 'script'
+  pass: boolean
+  cause?: string
+  /** Where a failure was sent; null means a person had to decide. */
+  target?: string | null
+  reason?: string
+  evidence?: { task: string; quote: string }
+  exitCode?: number
+  stderrTail?: string
+  /** Set when the check could not deliver a verdict at all. */
+  mechanical?: string
+  round?: number
+}
+
 /** One task of a projected run. */
 export interface TaskView {
   id: string
@@ -73,6 +90,12 @@ export interface TaskView {
   round?: number
   /** Whether the template declared a human gate on this task. */
   human?: boolean
+  /** Whether this task is a check node: it judges rather than produces. */
+  check?: boolean
+  /** Automatic returns this check node has made. */
+  returns?: number
+  /** The latest result of each check the node declared, by declaration index. */
+  verdicts?: VerdictView[]
   /** Who is accountable for this task, as the template declared it. */
   owner?: string
   /** Instance path the task was spliced under; absent for the root template's own tasks. */
@@ -136,9 +159,45 @@ export interface TaskDefinitionView {
   retry?: RetryPolicyView
   /** Whether this task opens a human gate in front of its dependents. */
   human?: boolean
+  /** Verifiers this node runs instead of a `do`, when it is a check node. */
+  checks?: CheckView[]
+  /** Automatic returns a check node may make before a person must decide. */
+  maxReturns?: number
   /** Who is accountable for this node, as the author wrote it. */
   owner?: string
 }
+
+/** One declared failure cause on a model check. */
+export interface CheckCauseView {
+  id: string
+  when: string
+  /** Where the work goes back to; null means a person must decide. */
+  target?: string | null
+}
+
+/** A verifier that judges artifacts in its own fresh child Session. */
+export interface ModelCheckView {
+  kind: 'model'
+  rubric: string
+  causes: CheckCauseView[]
+  agent?: string
+  model?: string
+  reasoningEffort?: string
+  maxTokens?: number
+  agentPreset?: string
+}
+
+/** A verifier that runs a command and judges by its exit status. */
+export interface ScriptCheckView {
+  kind: 'script'
+  run: string
+  workdir?: string
+  timeoutMs?: number
+  onFail: { target: string; reason?: string }
+}
+
+/** One verifier inside a check node. */
+export type CheckView = ModelCheckView | ScriptCheckView
 
 /** A retry policy, as the browser reads it. */
 export interface RetryPolicyView {
@@ -217,6 +276,12 @@ export interface IndexedTaskView {
   round?: number
   /** Whether the template declared a human gate on this task. */
   human?: boolean
+  /** Whether this task is a check node: it judges rather than produces. */
+  check?: boolean
+  /** Automatic returns this check node has made. */
+  returns?: number
+  /** The latest result of each check the node declared, by declaration index. */
+  verdicts?: VerdictView[]
   /** Who is accountable for this task, as the template declared it. */
   owner?: string
   /** Instance path the task was spliced under; absent for the root template's own tasks. */
@@ -523,6 +588,136 @@ function readFailure(value: unknown): FailureView | undefined {
   }
 }
 
+/**
+ * Narrow one check verdict.
+ * @param value - one entry of a task's `verdicts`.
+ * @returns the verdict, or `undefined` when it is unusable.
+ */
+function readVerdict(value: unknown): VerdictView | undefined {
+  if (!isRecord(value)) return undefined
+  const index = count(value.index)
+  const kind = text(value.kind)
+  const round = count(value.round)
+  if (index === undefined || (kind !== 'model' && kind !== 'script') || typeof value.pass !== 'boolean') return undefined
+  const cause = text(value.cause)
+  const target = value.target === null || value.target === undefined ? undefined : text(value.target)
+  const reason = text(value.reason)
+  const exitCode = count(value.exitCode)
+  const stderrTail = text(value.stderrTail)
+  const mechanical = text(value.mechanical)
+  const evidence = readEvidence(value.evidence)
+  return {
+    index,
+    kind,
+    pass: value.pass,
+    ...cause === undefined ? {} : { cause },
+    ...target === undefined ? {} : { target },
+    ...reason === undefined ? {} : { reason },
+    ...evidence === undefined ? {} : { evidence },
+    ...exitCode === undefined ? {} : { exitCode },
+    ...stderrTail === undefined ? {} : { stderrTail },
+    ...mechanical === undefined ? {} : { mechanical },
+    ...round === undefined ? {} : { round },
+  }
+}
+
+/**
+ * Narrow a verdict's evidence pair.
+ * @param value - the raw `evidence` field.
+ * @returns the pair, or `undefined` when either half is missing.
+ */
+function readEvidence(value: unknown): { task: string; quote: string } | undefined {
+  if (!isRecord(value)) return undefined
+  const task = text(value.task)
+  const quote = text(value.quote)
+  return task === undefined || quote === undefined ? undefined : { task, quote }
+}
+
+/**
+ * Narrow a task's recorded verdict list.
+ * @param value - the raw `verdicts` array.
+ * @returns the verdicts, or `undefined` when none is usable.
+ */
+function readVerdicts(value: unknown): VerdictView[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const verdicts: VerdictView[] = []
+  for (const entry of value) {
+    const verdict = readVerdict(entry)
+    if (verdict !== undefined) verdicts.push(verdict)
+  }
+  return verdicts.length === 0 ? undefined : verdicts
+}
+
+/**
+ * Narrow a task's or template's check list.
+ * @param value - the raw `checks` array.
+ * @returns the checks, or `undefined` when none is usable.
+ */
+function readChecks(value: unknown): CheckView[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const checks: CheckView[] = []
+  for (const entry of value) {
+    if (!isRecord(entry)) continue
+    const kind = text(entry.kind)
+    if (kind === 'script') {
+      const run = text(entry.run)
+      const onFail = isRecord(entry.onFail) ? entry.onFail : undefined
+      const target = onFail === undefined ? undefined : text(onFail.target)
+      if (run === undefined || target === undefined) continue
+      const reason = onFail === undefined ? undefined : text(onFail.reason)
+      const workdir = text(entry.workdir)
+      const timeoutMs = count(entry.timeoutMs)
+      checks.push({
+        kind: 'script',
+        run,
+        onFail: { target, ...reason === undefined ? {} : { reason } },
+        ...workdir === undefined ? {} : { workdir },
+        ...timeoutMs === undefined ? {} : { timeoutMs },
+      })
+      continue
+    }
+    if (kind !== 'model') continue
+    const rubric = text(entry.rubric)
+    const causes = readCauses(entry.causes)
+    if (rubric === undefined || causes === undefined) continue
+    const agent = text(entry.agent)
+    const model = text(entry.model)
+    const reasoningEffort = text(entry.reasoningEffort)
+    const maxTokens = count(entry.maxTokens)
+    const agentPreset = text(entry.agentPreset)
+    checks.push({
+      kind: 'model',
+      rubric,
+      causes,
+      ...agent === undefined ? {} : { agent },
+      ...model === undefined ? {} : { model },
+      ...reasoningEffort === undefined ? {} : { reasoningEffort },
+      ...maxTokens === undefined ? {} : { maxTokens },
+      ...agentPreset === undefined ? {} : { agentPreset },
+    })
+  }
+  return checks.length === 0 ? undefined : checks
+}
+
+/**
+ * Narrow a model check's declared causes.
+ * @param value - the raw `causes` array.
+ * @returns the causes, or `undefined` when none is usable.
+ */
+function readCauses(value: unknown): CheckCauseView[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const causes: CheckCauseView[] = []
+  for (const entry of value) {
+    if (!isRecord(entry)) continue
+    const id = text(entry.id)
+    const when = text(entry.when)
+    if (id === undefined || when === undefined) continue
+    const target = entry.target === null || entry.target === undefined ? undefined : text(entry.target)
+    causes.push({ id, when, ...target === undefined ? {} : { target } })
+  }
+  return causes.length === 0 ? undefined : causes
+}
+
 function readTask(value: unknown): TaskView | undefined {
   if (!isRecord(value)) return undefined
   const id = text(value.id)
@@ -540,6 +735,8 @@ function readTask(value: unknown): TaskView | undefined {
   const round = count(value.round)
   const owner = ownerText(value.owner)
   const instance = text(value.instance)
+  const returns = count(value.returns)
+  const verdicts = readVerdicts(value.verdicts)
   return {
     id,
     status: status as TaskStatus,
@@ -556,6 +753,9 @@ function readTask(value: unknown): TaskView | undefined {
     ...value.restored === true ? { restored: true } : {},
     ...round === undefined ? {} : { round },
     ...value.human === true ? { human: true } : {},
+    ...value.check === true ? { check: true } : {},
+    ...returns === undefined ? {} : { returns },
+    ...verdicts === undefined ? {} : { verdicts },
     ...owner === undefined ? {} : { owner },
     ...instance === undefined ? {} : { instance },
   }
@@ -586,6 +786,8 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
   const round = count(value.round)
   const owner = ownerText(value.owner)
   const instance = text(value.instance)
+  const returns = count(value.returns)
+  const verdicts = readVerdicts(value.verdicts)
   return {
     id,
     status: status as TaskStatus,
@@ -605,6 +807,9 @@ function readIndexedTask(value: unknown): IndexedTaskView | undefined {
     ...value.restored === true ? { restored: true } : {},
     ...round === undefined ? {} : { round },
     ...value.human === true ? { human: true } : {},
+    ...value.check === true ? { check: true } : {},
+    ...returns === undefined ? {} : { returns },
+    ...verdicts === undefined ? {} : { verdicts },
     ...owner === undefined ? {} : { owner },
     ...instance === undefined ? {} : { instance },
   }
@@ -741,7 +946,9 @@ export function readTaskDefinition(value: unknown): TaskDefinitionView | undefin
   if (id === undefined) return undefined
   const instruction = text(value.do)
   const subPipeline = readSubPipeline(value.subPipeline)
-  if (instruction === undefined && subPipeline === undefined) return undefined
+  const checks = readChecks(value.checks)
+  const maxReturns = count(value.maxReturns)
+  if (instruction === undefined && subPipeline === undefined && checks === undefined) return undefined
   const agent = text(value.agent)
   const model = text(value.model)
   const reasoningEffort = text(value.reasoningEffort)
@@ -763,6 +970,8 @@ export function readTaskDefinition(value: unknown): TaskDefinitionView | undefin
     ...output === undefined ? {} : { output },
     ...retry === undefined ? {} : { retry },
     ...value.human === true ? { human: true } : {},
+    ...checks === undefined ? {} : { checks },
+    ...maxReturns === undefined ? {} : { maxReturns },
     // Empty is absent: an owner left blank is not a person named "".
     ...taskOwner === undefined ? {} : { owner: taskOwner },
   }

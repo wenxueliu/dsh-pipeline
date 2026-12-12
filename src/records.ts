@@ -136,8 +136,12 @@ export const taskRecordSchema = z.object({
   restored: z.boolean().optional(),
   /** The rework round this transition belongs to; absent reads as round 1. */
   round: z.number().int().positive().optional(),
+  /** Automatic returns a check node has made; absent reads as 0. */
+  returns: z.number().int().nonnegative().optional(),
   /** Whether the task opens a human gate; written with the initial `pending` row. */
   human: z.boolean().optional(),
+  /** Whether the task is a check node; written with the initial `pending` row. */
+  check: z.boolean().optional(),
   /** Who is accountable for the task; written with the initial `pending` row. */
   owner: z.string().min(1).max(30).optional(),
   /**
@@ -146,6 +150,47 @@ export const taskRecordSchema = z.object({
    */
   instance: z.string().max(400).optional(),
 })
+
+/** The artifact a model verdict quoted, as the check record keeps it. */
+export const checkEvidenceSchema = z.object({
+  task: z.string().min(1),
+  quote: z.string().min(1).max(1_000),
+}).strict()
+
+/**
+ * One check's result in one round.
+ *
+ * Separate from the task transitions for the same reason gates are: a check
+ * result is evidence about the work, not a state of the node. It survives the
+ * node being reset into the next round, which is exactly when a reader needs it.
+ */
+export const checkRecordSchema = z.object({
+  version: z.literal(1),
+  runId: z.string().min(1),
+  taskId: z.string().min(1),
+  /** Which round of the check node produced this result. */
+  round: z.number().int().positive(),
+  /** Position in the node's `checks` array. */
+  index: z.number().int().nonnegative(),
+  kind: z.enum(['model', 'script']),
+  /** Whether this check accepted the work. */
+  pass: z.boolean(),
+  /** The declared cause the checker picked; absent when it passed or could not judge. */
+  cause: z.string().min(1).optional(),
+  /** Where a failure sends work; null or absent when a person must decide. */
+  target: z.string().min(1).nullable().optional(),
+  reason: z.string().max(2_000).optional(),
+  evidence: checkEvidenceSchema.optional(),
+  /** Script checks: the exit status that decided the verdict. */
+  exitCode: z.number().int().optional(),
+  /** Script checks: the stderr tail kept as evidence. */
+  stderrTail: z.string().max(4_000).optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  /** Set when this check could not deliver a verdict at all. */
+  mechanical: z.string().max(2_000).optional(),
+  /** Child Session of a model check, once it published. */
+  childSessionId: z.string().min(1).optional(),
+}).strict()
 
 /**
  * One human-gate decision.
@@ -230,8 +275,29 @@ declare module '@deepseek-ai/dsh-session/types' {
       skippedBy?: string | undefined
       restored?: boolean | undefined
       round?: number | undefined
+      returns?: number | undefined
       human?: boolean | undefined
+      check?: boolean | undefined
       instance?: string
+    }
+    /** One check's result within a run, kept across the round it belongs to. */
+    'plugin:dsh-pipeline/check': {
+      version: 1
+      runId: string
+      taskId: string
+      round: number
+      index: number
+      kind: 'model' | 'script'
+      pass: boolean
+      cause?: string
+      target?: string | null
+      reason?: string
+      evidence?: { task: string; quote: string }
+      exitCode?: number
+      stderrTail?: string
+      durationMs?: number
+      mechanical?: string
+      childSessionId?: string
     }
     /** One human-gate decision within a run. */
     'plugin:dsh-pipeline/gate': {

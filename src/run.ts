@@ -12,6 +12,10 @@
  */
 
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { aggregateResults, budgetDecision, resolveReturnBudget } from './check.ts'
+import type { CheckHistoryEntry, CheckResult, FailingCheck } from './check.ts'
+import { computeLevels } from './dag.ts'
+import { classifyFailure } from './failure.ts'
 import type { FailureEnvelope } from './failure.ts'
 import { renderTaskPrompt } from './prompt.ts'
 import type { ReworkBrief, RunStatus, TaskDefinition, TaskStatus } from './types.ts'
@@ -53,6 +57,8 @@ export type TaskTransition = {
   restored?: boolean | undefined
   /** 1-based rework round; absent reads as round 1. */
   round?: number | undefined
+  /** Automatic returns this check node has made; absent reads as 0. */
+  returns?: number | undefined
 }
 
 /** A task's state as a re-entry restores it, before the graph is driven again. */
@@ -63,6 +69,14 @@ export interface TaskSeed {
   readonly attempt?: number | undefined
   /** Rework round the task is on. */
   readonly round?: number | undefined
+  /** Automatic returns a check node already made; carried across a resume. */
+  readonly returns?: number | undefined
+  /** The failure signature of its last automatic return, when one was recorded. */
+  readonly lastSignature?: string | undefined
+  /** Earlier rounds of a check node, as its next checker reads them. */
+  readonly history?: readonly CheckHistoryEntry[] | undefined
+  /** Whether this gate is a check escalation rather than a person's review. */
+  readonly escalated?: boolean | undefined
 }
 
 /**
@@ -92,6 +106,11 @@ export interface OpenGate {
    * someone's work, and the person approving may not be that person.
    */
   readonly owner?: string | undefined
+  /**
+   * Set when a check node, not a person's review, put the run here: its automatic
+   * return budget is spent, or its checks could not attribute the failure.
+   */
+  readonly escalated?: boolean | undefined
 }
 
 /**
@@ -123,6 +142,44 @@ export type DagRunOptions = {
     started: (childSessionId: string, provider: string) => void,
     attempt: number,
   ) => Promise<TaskOutcome>
+  /**
+   * Run a check node's verifiers and report one result per check, in declaration
+   * order. The scheduler aggregates them and applies the return; it never talks
+   * to a provider or a shell itself.
+   * @param task - the check node.
+   * @param artifacts - outputs under review, keyed by their recorded ids.
+   * @param signal - aborts on run abort or the group's deadline.
+   * @param started - reports a check's child Session as soon as it publishes.
+   * @param attempt - 1-based attempt of the whole group.
+   * @returns one result per check; absent entries are treated as mechanical failures.
+   */
+  executeChecks?: (
+    task: TaskDefinition,
+    artifacts: ReadonlyMap<string, string>,
+    history: readonly CheckHistoryEntry[],
+    signal: AbortSignal,
+    started: (index: number, childSessionId: string, provider: string) => void,
+    attempt: number,
+  ) => Promise<readonly CheckResult[]>
+  /**
+   * Report one check's result, before the group's decision is applied, so the
+   * service can record what each verifier said.
+   * @param taskId - the check node.
+   * @param round - the round the result belongs to.
+   * @param result - what that check found.
+   */
+  onCheckResult?: (taskId: string, round: number, result: CheckResult) => void
+  /**
+   * The operator's ceiling on a check node's automatic returns. A template may
+   * ask for fewer; the ceiling wins.
+   */
+  maxCheckReturns?: number
+  /**
+   * How many child sessions one check node may run at once. The scheduler
+   * reserves this many concurrency slots for the group, so a check node cannot
+   * exceed `maxConcurrentTasks` by starting its verifiers in parallel.
+   */
+  maxCheckParallelism?: number
   onChange: (transition: TaskTransition) => void
   /** Called once with a terminal status after every task settled. */
   onFinish: (status: Exclude<RunStatus, 'running'>) => void
@@ -184,6 +241,14 @@ type TaskState = {
   attempt: number
   /** 1-based rework round; advances when a person sends this task back. */
   round: number
+  /** Automatic returns this check node has made, across rounds and resumes. */
+  returns: number
+  /** The failure signature its last automatic return carried, when it made one. */
+  lastSignature: string | undefined
+  /** Set while a check node is parked for a person rather than for a review. */
+  escalated: boolean
+  /** Earlier rounds of a check node; what lets a checker notice a repeat. */
+  history: CheckHistoryEntry[]
 }
 
 /** Runs one DAG to settlement with bounded parallelism. */
@@ -193,6 +258,8 @@ export class DagRun {
   private completion: Promise<Exclude<RunStatus, 'running'>> | undefined
   /** Resolves when a parked run has something new to consider; replaced per park. */
   private wake: (() => void) | undefined
+  /** Concurrency slots currently reserved, counting a check group as several. */
+  private slots = 0
   /** Gates currently holding the run, in task order. */
   private readonly gates = new Map<string, OpenGate>()
   /** `taskId:round` of every gate already offered to whoever can settle it. */
@@ -208,6 +275,8 @@ export class DagRun {
   private readonly presenting = new Set<string>()
   /** Feedback a returned task has not yet been given, keyed by the task to redo. */
   private readonly briefs = new Map<string, ReworkBrief>()
+  /** Topological level per task id, computed once: a return ranks its candidates by it. */
+  private readonly levels: Record<string, number>
 
   /**
    * @param options - task list and the callbacks that execute, record, and finalize them.
@@ -224,8 +293,13 @@ export class DagRun {
         output: seed?.output,
         attempt: seed?.attempt ?? 0,
         round: seed?.round ?? 1,
+        returns: seed?.returns ?? 0,
+        lastSignature: seed?.lastSignature,
+        history: [...seed?.history ?? []],
+        escalated: seed?.escalated ?? false,
       }
     })
+    this.levels = computeLevels(options.tasks)
     // A gate the seed restored is holding from the moment the run is live, so a
     // decision that arrives before the first drive() still finds it.
     for (const state of this.states) {
@@ -280,6 +354,10 @@ export class DagRun {
       ? this.approveGate(state)
       : this.returnGate(state, decision.target, decision.feedback, reset)
     if (!applied) return false
+    // A person taking over is a fresh start: the repeated-signature guard must not
+    // immediately escalate the next automatic round because the previous one
+    // looked the same. The budget itself still stands.
+    if (decision.action === 'return') state.lastSignature = undefined
     this.options.onGateSettled?.(gate, decision, reset)
     this.wake?.()
     return true
@@ -408,7 +486,13 @@ export class DagRun {
    */
   private approveGate(state: TaskState): boolean {
     this.gates.delete(state.task.id)
-    this.transition(state, 'done', { output: state.output, attempt: state.attempt, round: state.round })
+    state.escalated = false
+    this.transition(state, 'done', {
+      output: state.output,
+      attempt: state.attempt,
+      round: state.round,
+      ...state.returns === 0 ? {} : { returns: state.returns },
+    })
     return true
   }
 
@@ -449,8 +533,12 @@ export class DagRun {
       state.round += 1
       state.attempt = 0
       state.output = undefined
+      state.escalated = false
       reset.push(id)
-      this.transition(state, 'pending', { round: state.round })
+      this.transition(state, 'pending', {
+        round: state.round,
+        ...state.returns === 0 ? {} : { returns: state.returns },
+      })
     }
     return true
   }
@@ -514,23 +602,54 @@ export class DagRun {
       output: state.output ?? '',
       targets: this.ancestryOf(state.task.id),
       ...state.task.owner === undefined ? {} : { owner: state.task.owner },
+      ...state.escalated ? { escalated: true } : {},
     }
   }
 
   private spawnReady(active: Set<Promise<void>>): void {
     if (this.controller.signal.aborted) return
     for (const state of this.states) {
-      if (active.size >= this.options.maxConcurrentTasks) return
       if (state.status !== 'pending') continue
       if (!(state.task.depends_on ?? []).every(dependency => this.stateOf(dependency)?.status === 'done')) continue
+      const cost = this.concurrencyCost(state)
+      // A check group is several children behind one promise, so counting
+      // promises would let it exceed the host's budget. A cheaper task later in
+      // the list may still fit, so skip rather than stop.
+      if (this.slots + cost > this.options.maxConcurrentTasks) continue
+      this.slots += cost
       const task = this.runTask(state)
       active.add(task)
-      void task.then(() => { active.delete(task) }, () => { active.delete(task) })
+      const release = (): void => {
+        this.slots -= cost
+        active.delete(task)
+      }
+      void task.then(release, release)
     }
   }
 
   /**
+   * How many concurrency slots one task occupies while it runs.
+   *
+   * A plain task is one child Session. A check node is a group: it reserves as
+   * many slots as it may run verifiers at once, capped by the group's own limit
+   * and by the run's budget.
+   * @param state - the task about to start.
+   * @returns the slots to reserve, at least one.
+   */
+  private concurrencyCost(state: TaskState): number {
+    const checks = state.task.checks
+    if (checks === undefined || checks.length === 0) return 1
+    const limit = this.options.maxCheckParallelism ?? 4
+    return Math.max(1, Math.min(checks.length, limit, this.options.maxConcurrentTasks))
+  }
+
+  /**
    * Run one task to settlement, retrying while the policy allows.
+   *
+   * A plain task runs one child Session per attempt. A check node runs its
+   * verifiers instead and settles through the same gate vocabulary: passing is
+   * `done`, rejecting the work is a return into a new round, and a budget that is
+   * spent parks the run for a person.
    * @param state - the task state to drive.
    */
   private async runTask(state: TaskState): Promise<void> {
@@ -551,6 +670,7 @@ export class DagRun {
         dependsOn: [...(state.task.depends_on ?? [])],
         attempt: 1,
         round: state.round,
+        ...state.returns === 0 ? {} : { returns: state.returns },
         ...restored ? { restored: true } : {},
       })
       return
@@ -561,14 +681,11 @@ export class DagRun {
     const brief = this.briefs.get(state.task.id)
     this.briefs.delete(state.task.id)
 
-    const upstream = new Map<string, string>()
     // Expansion publishes a dependency under the name its own template author
     // wrote; a hand-written graph has no aliases and keys by the task id itself.
-    const names = state.task.upstreamNames
-    for (const dependency of state.task.depends_on ?? []) {
-      upstream.set(names?.[dependency] ?? dependency, this.stateOf(dependency)?.output ?? '')
-    }
+    const upstream = this.artifactsOf(state)
     const prompt = renderTaskPrompt(state.task, this.options.params, upstream, brief)
+    const checks = state.task.checks
 
     while (true) {
       state.attempt += 1
@@ -581,6 +698,14 @@ export class DagRun {
         round: state.round,
         ...state.task.agent === undefined ? {} : { agent: state.task.agent },
       })
+
+      if (checks !== undefined && checks.length > 0) {
+        const outcome = await this.attemptChecks(state, upstream, attempt)
+        if (outcome.kind === 'settled') return
+        if (!(await this.retryOrFail(state, outcome.error, outcome.failure, attempt))) return
+        continue
+      }
+
       let outcome: TaskOutcome
       try {
         outcome = await this.options.execute(
@@ -612,34 +737,237 @@ export class DagRun {
         this.transition(state, 'done', { output: outcome.output, attempt, round: state.round })
         return
       }
-
-      const failure = outcome.failure
-      // A run abort is the operator's stop, not a failure to retry.
-      const decision = this.controller.signal.aborted || failure === undefined || this.options.decideRetry === undefined
-        ? undefined
-        : this.options.decideRetry(state.task, failure, attempt)
-      if (decision === undefined) {
-        this.transition(state, 'failed', {
-          error: outcome.error,
-          attempt,
-          ...failure === undefined ? {} : { failure },
-        })
-        this.skipDependents(state.task.id, `dependency "${state.task.id}" failed`)
-        return
-      }
-      const wait = this.options.wait ?? realWait
-      try {
-        await wait(decision.delayMs, this.controller.signal)
-      } catch {
-        // The abort rejected the wait; settle failed and let drive() close the run.
-        this.transition(state, 'failed', {
-          error: outcome.error,
-          attempt,
-          ...failure === undefined ? {} : { failure },
-        })
-        return
-      }
+      if (!(await this.retryOrFail(state, outcome.error, outcome.failure, attempt))) return
     }
+  }
+
+  /**
+   * Collect the outputs a task's dependencies published, keyed the way the task's
+   * own template author named them.
+   * @param state - the task whose dependencies are read.
+   * @returns the upstream outputs; a missing dependency contributes an empty string.
+   */
+  private artifactsOf(state: TaskState): Map<string, string> {
+    const artifacts = new Map<string, string>()
+    const names = state.task.upstreamNames
+    for (const dependency of state.task.depends_on ?? []) {
+      const source = this.stateOf(dependency)
+      // A check publishes a verdict, not an artifact: depending on it buys
+      // ordering only, so its output never reaches a downstream prompt.
+      if (source?.task.checks !== undefined) continue
+      artifacts.set(names?.[dependency] ?? dependency, source?.output ?? '')
+    }
+    return artifacts
+  }
+
+  /**
+   * Run a check node's group once and apply its decision.
+   *
+   * The service executes the verifiers; everything here is routing: aggregate the
+   * verdicts, consult the return budget, then release, return, or escalate.
+   * @param state - the check node.
+   * @param artifacts - the outputs under review.
+   * @param attempt - the group's 1-based attempt.
+   * @returns `settled` when the node moved, or the failure that may still retry.
+   */
+  private async attemptChecks(
+    state: TaskState,
+    artifacts: ReadonlyMap<string, string>,
+    attempt: number,
+  ): Promise<{ kind: 'settled' } | { kind: 'failed'; error: string; failure: FailureEnvelope }> {
+    const checks = state.task.checks ?? []
+    const execute = this.options.executeChecks
+    if (execute === undefined) {
+      return this.checkFailure(state, 'this host cannot run checks', attempt)
+    }
+    let results: readonly CheckResult[]
+    let reportedSession = false
+    try {
+      results = await execute(
+        state.task,
+        artifacts,
+        state.history,
+        this.controller.signal,
+        (_index, childSessionId, provider) => {
+          if (reportedSession) return
+          reportedSession = true
+          this.transition(state, 'in_progress', {
+            childSessionId,
+            attempt,
+            ...provider === '' ? {} : { agent: provider },
+          })
+        },
+        attempt,
+      )
+    } catch (error: unknown) {
+      results = [{
+        index: 0,
+        kind: checks[0]?.kind ?? 'model',
+        mechanical: error instanceof Error ? error.message : String(error),
+      }]
+    }
+    // A service that answers for only some checks leaves a hole in the group, and
+    // a missing answer is not a pass.
+    const settled = checks.map((check, index) => results.find(result => result.index === index) ?? {
+      index,
+      kind: check.kind,
+      mechanical: 'the check produced no result',
+    })
+    for (const result of settled) this.options.onCheckResult?.(state.task.id, state.round, result)
+
+    const decision = aggregateResults(settled, this.levels)
+    if (decision.kind === 'mechanical') {
+      return this.checkFailure(state, decision.problems.join('; '), attempt)
+    }
+    if (decision.kind === 'pass') {
+      state.output = `${String(settled.length)} check${settled.length === 1 ? '' : 's'} passed`
+      this.transition(state, 'done', {
+        output: state.output,
+        attempt,
+        round: state.round,
+        ...state.returns === 0 ? {} : { returns: state.returns },
+      })
+      return { kind: 'settled' }
+    }
+    if (decision.kind === 'escalate') {
+      this.remember(state, null, decision.findings, decision.feedback)
+      this.escalate(state, decision.feedback, attempt, 'no check could attribute the failure')
+      return { kind: 'settled' }
+    }
+    if (!this.ancestryOf(state.task.id).includes(decision.target)) {
+      return this.checkFailure(
+        state,
+        `check returned work to "${decision.target}", which is not upstream of "${state.task.id}"`,
+        attempt,
+      )
+    }
+    const budget = resolveReturnBudget(state.task.maxReturns, this.options.maxCheckReturns ?? 3)
+    const action = budgetDecision(state.returns, budget, decision.signature, state.lastSignature)
+    if (action !== 'return') {
+      this.remember(state, decision.target, decision.findings, decision.feedback)
+      this.escalate(
+        state,
+        decision.feedback,
+        attempt,
+        action === 'repeated'
+          ? 'the same checks failed again after a rerun'
+          : `the automatic return budget of ${String(budget)} is spent`,
+      )
+      return { kind: 'settled' }
+    }
+    state.returns += 1
+    state.lastSignature = decision.signature
+    this.remember(state, decision.target, decision.findings, decision.feedback)
+    state.output = decision.feedback
+    const reset: string[] = []
+    this.returnGate(state, decision.target, decision.feedback, reset)
+    return { kind: 'settled' }
+  }
+
+  /**
+   * Keep one failed round for the next checker to read.
+   *
+   * Without it a checker cannot tell "the same defect survived the rerun" from
+   * "a new defect appeared", which is the difference between escalating early
+   * and spending another round.
+   * @param state - the check node.
+   * @param target - where the round sent work, or null when it escalated.
+   * @param findings - the failing checks.
+   * @param feedback - the composed brief.
+   */
+  private remember(
+    state: TaskState,
+    target: string | null,
+    findings: readonly FailingCheck[],
+    feedback: string,
+  ): void {
+    state.history.push({
+      round: state.round,
+      failed: findings.map(finding => `${finding.kind} #${String(finding.index)}`),
+      target,
+      feedback,
+    })
+  }
+
+  /**
+   * Classify a mechanical check failure, which may still be retried.
+   * @param state - the check node.
+   * @param message - what the host observed.
+   * @param attempt - the 1-based attempt.
+   * @returns the failure a caller hands back to {@link retryOrFail}.
+   */
+  private checkFailure(
+    _state: TaskState,
+    message: string,
+    attempt: number,
+  ): { kind: 'failed'; error: string; failure: FailureEnvelope } {
+    return {
+      kind: 'failed',
+      error: message,
+      failure: classifyFailure({ message, attempt, at: Date.now(), expectsOutput: false }),
+    }
+  }
+
+  /**
+   * Park a check node for a person, with everything the checkers said.
+   * @param state - the check node.
+   * @param feedback - the composed failures.
+   * @param attempt - the 1-based attempt that failed.
+   * @param reason - why the automatic path stopped.
+   */
+  private escalate(state: TaskState, feedback: string, attempt: number, reason: string): void {
+    state.escalated = true
+    state.output = `${feedback}\n\nescalated to a person: ${reason}`
+    this.transition(state, 'awaiting_human', {
+      output: state.output,
+      attempt,
+      round: state.round,
+      ...state.returns === 0 ? {} : { returns: state.returns },
+    })
+    this.openGate(state)
+  }
+
+  /**
+   * Settle one failed attempt: wait and retry when the policy allows, otherwise
+   * fail the task and skip its downstream closure.
+   * @param state - the task.
+   * @param error - the failure message.
+   * @param failure - the classified envelope, when there is one.
+   * @param attempt - the 1-based attempt that failed.
+   * @returns whether the task will be attempted again.
+   */
+  private async retryOrFail(
+    state: TaskState,
+    error: string,
+    failure: FailureEnvelope | undefined,
+    attempt: number,
+  ): Promise<boolean> {
+    // A run abort is the operator's stop, not a failure to retry.
+    const decision = this.controller.signal.aborted || failure === undefined || this.options.decideRetry === undefined
+      ? undefined
+      : this.options.decideRetry(state.task, failure, attempt)
+    if (decision === undefined) {
+      this.transition(state, 'failed', {
+        error,
+        attempt,
+        ...failure === undefined ? {} : { failure },
+      })
+      this.skipDependents(state.task.id, `dependency "${state.task.id}" failed`)
+      return false
+    }
+    const wait = this.options.wait ?? realWait
+    try {
+      await wait(decision.delayMs, this.controller.signal)
+    } catch {
+      // The abort rejected the wait; settle failed and let drive() close the run.
+      this.transition(state, 'failed', {
+        error,
+        attempt,
+        ...failure === undefined ? {} : { failure },
+      })
+      return false
+    }
+    return true
   }
 
   private skipDependents(failedId: string, reason: string): void {
@@ -680,6 +1008,7 @@ export class DagRun {
       skippedBy?: string | undefined
       restored?: boolean | undefined
       round?: number | undefined
+      returns?: number | undefined
     } = {},
   ): void {
     const { childSessionId, dependsOn } = detail
@@ -698,6 +1027,7 @@ export class DagRun {
       ...detail.skippedBy === undefined ? {} : { skippedBy: detail.skippedBy },
       ...detail.restored === undefined ? {} : { restored: detail.restored },
       ...detail.round === undefined ? {} : { round: detail.round },
+      ...detail.returns === undefined ? {} : { returns: detail.returns },
     })
   }
 }

@@ -35,7 +35,7 @@ When a run starts, that version's tasks are spliced into the same graph under `<
 
 - The reference's `depends_on` feeds the referenced graph's first tasks; the reference's dependents wait for its last tasks — a fan-in when there are several.
 - Those first tasks receive the actual upstream data as `input.entry`: the text of a single dependency, or an object keyed by their authored names when there are several. Inside the spliced graph, every task still sees its own template's upstream ids, so the referenced instruction reads exactly as it does when run alone. The whole graph shares the run's `params`.
-- Retry, gates, timeouts, concurrency, resume, and abort are all per node, exactly as if the tasks had been written in the parent. A reference cannot set `retry`, `human`, `owner`, `output`, or the runtime fields — declare them on the referenced template's tasks.
+- Retry, gates, checks, timeouts, concurrency, resume, and abort are all per node, exactly as if the tasks had been written in the parent. A reference cannot set `retry`, `human`, `owner`, `output`, `checks`, or the runtime fields — declare them on the referenced template's tasks.
 - Write `version` to pin it; omit it and the run pins whatever the template serves when it starts. The run records the resolved versions and its entire expansion, so a later version of the referenced template never rewrites what a finished or resumed run did.
 - Two uses of the same template are two instances with distinct ids and separate frames. They share the run's parameters; give them different upstream tasks, or run them separately, when they need different inputs.
 - Limits: `maxNestedDepth` (3) and `maxExpandedTasks` (128). Cycles, archived targets, and missing versions are refused before the run starts. Conditional routing is out of scope — the expanded graph is static.
@@ -135,6 +135,18 @@ If no card could be shown — a profile without the user-questions service, a ca
 A run parked at a gate survives a restart. The startup repair leaves it alone instead of closing it as `aborted`, and the next decision rebuilds the scheduler from the run's own recorded state under the same run id: finished tasks keep their outputs, the gate still holds, nothing is re-executed. A gated run cannot be resumed, though — resume is for runs that stopped, and a run waiting for you has not.
 
 Each decision is recorded as its own `plugin:dsh-pipeline/gate` row — opened, approved, or returned with the target, the reason, and the tasks it reset — so the history of who sent what back survives every redraw of the graph. The preview warns about a gate with nothing downstream: it is legal, a person may still review it and send work back, but approving it changes nothing.
+
+## Check nodes
+
+A node may declare `checks` instead of `do`: a group of verifiers that judges the artifacts it depends on. It is optional and problem-driven — a check earns its cost only where a model has actually missed a node, or where a wrong artifact would surface much later. A check node cannot set `human`, `output`, or the runtime fields, and cannot be a reference.
+
+The group runs its checks in parallel and settles once. A **model check** is a fresh child Session that receives the rubric, the declared causes, the artifacts, the previous rounds, and the exact JSON shape; it only classifies a failure into a declared cause, never names a node. A **script check** runs a command through the host's shell executor: exit 0 passes, non-zero rejects, and a command that cannot run at all (disabled feature, timeout, sandbox denial) is a mechanical failure rather than a rejection.
+
+All checks must pass before the dependents start. Any rejection returns the work to the target its cause names: that target and everything downstream of it, the check node included, return to `Pending` in a new round. Several failures produce one return, to the target earliest in the graph, carrying every failure's reason and evidence in the rerun's `input.rework`. `max_returns` (default 2, host-capped) bounds the automatic returns; a spent budget, a repeated failure signature, or an unattributable failure parks the run at a human gate on the check node, where a person accepts the rejected work or sends it back without spending the automatic budget.
+
+The verdict is not an artifact. A dependent that depends on a check buys ordering only; its prompt carries the producers it named in `depends_on` itself. A check node cannot depend on another check node, because there would be no artifact to inspect. Whether a stage is one check node with several checks or several check nodes is the author's choice; both run their verifiers in parallel. The preview warns when a consumer reads a checked producer without depending on the check, and when a check node has nothing downstream.
+
+Each check's result is its own `plugin:dsh-pipeline/check` row — index, kind, pass, cause, target, reason, evidence, exit code — kept across the round it belongs to, while the catalog carries the latest result per check for the panel.
 
 ## What a run records about itself
 

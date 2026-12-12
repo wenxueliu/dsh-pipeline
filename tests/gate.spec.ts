@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { GATE_APPROVE_LABEL, askGateDecision } from '../src/gate.ts'
+import { GATE_ACCEPT_LABEL, GATE_APPROVE_LABEL, askGateDecision } from '../src/gate.ts'
 import { DagRun } from '../src/run.ts'
 import type { DagRunOptions, GateDecision, OpenGate, TaskTransition } from '../src/run.ts'
 import type { TaskDefinition } from '../src/types.ts'
@@ -366,6 +366,19 @@ describe('askGateDecision', () => {
     const unowned = seam([{ id: 'pipeline-gate-decision', selected: [GATE_APPROVE_LABEL] }])
     await askGateDecision(unowned as never, { gate, titles, agent: {} })
     expect(unowned.asked[0]?.questions[0]?.detail).toContain('**Owner.** not declared')
+  })
+
+  it('words an escalation as rejected work, and accepts it with its own label', async () => {
+    const questions = seam([{ id: 'pipeline-gate-decision', selected: [GATE_ACCEPT_LABEL] }])
+    await expect(askGateDecision(questions as never, {
+      gate: { ...gate, escalated: true, output: 'the checks rejected this' },
+      titles,
+      agent: {},
+    })).resolves.toEqual({ action: 'approve' })
+    const [decision] = questions.asked[0]?.questions ?? []
+    expect(decision?.options?.[0]?.label).toBe(GATE_ACCEPT_LABEL)
+    expect(decision?.detail).toContain('rejected by its checks')
+    expect(decision?.detail).toContain('the checks rejected this')
   })
 
   it('reads the approve label as approval and nothing else', async () => {

@@ -1614,3 +1614,49 @@
 .dsh-pipeline-retryList {
   margin-bottom: 6px;
 }
+
+/* A check node judges instead of producing; the label sits below the subtitle. */
+.dsh-pipeline-dagCheck {
+  fill: var(--dsw-alias-label-tertiary);
+  font-family: var(--dsw-font-mono, ui-monospace, Menlo, monospace);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.dsh-pipeline-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dsh-pipeline-check {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.dsh-pipeline-check[data-pass='false'] {
+  border-color: var(--dsw-alias-state-warn-primary);
+}
+
+.dsh-pipeline-checkHead {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.dsh-pipeline-checkReason {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dsh-pipeline-checkCauses {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
